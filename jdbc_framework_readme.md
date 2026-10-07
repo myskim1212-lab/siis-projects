@@ -1693,7 +1693,8 @@ time_between_eviction_runs_millis = 30000
 min_evictable_idle_time_millis = 600000
 
 # 드라이버 레벨 타임아웃 (Oracle)
-connection_properties = "oracle.net.CONNECT_TIMEOUT=15000;oracle.net.READ_TIMEOUT=60000"
+connection_properties = "oracle.net.CONNECT_TIMEOUT=15000;oracle.jdbc.ReadTimeout=60000"
+# validation_query_timeout 은 설정하지 않는다 (ReadTimeout 무력화 방지, 10.2.2-9)
 ```
 
 #### 10.2.1 주요 파라미터
@@ -1704,26 +1705,46 @@ connection_properties = "oracle.net.CONNECT_TIMEOUT=15000;oracle.net.READ_TIMEOU
 | `maxIdle` | 풀에 유휴로 유지할 커넥션 수 상한 (⚠️ 10.2.2 참고 — 기대만큼 강하게 작동하지 않는다) | `maxActive` |
 | `minIdle` | 풀에 유지할 최소 유휴 커넥션 수 — 아무리 오래 유휴여도 이 개수 밑으로는 정리되지 않음 | `initialSize` |
 | `initialSize` | 풀 시작 시 미리 만들어두는 커넥션 수 | 10 |
-| `maxWait` | 풀이 꽉 찼을 때(=`maxActive` 도달) 커넥션을 기다릴 최대 시간(ms), 초과 시 예외 | 30000 |
+| `maxWait` | `getConnection()` 호출 전체에 대한 대기 시간 예산(ms). `maxActive` 도달로 반납을 기다리는 시간뿐 아니라, 유휴 커넥션을 검증하다 실패해 폐기하고 재시도하는 데 걸리는 시간까지 이 하나의 예산에서 소진된다 (⚠️ 10.2.2-6 참고). 초과 시 예외 | 30000 |
 | `maxAge` | 커넥션 생성 후 이 시간(ms)이 지나면 재연결(내용물 교체, 개수는 불변). `0`=비활성 | 0 |
 | `testOnBorrow` | 빌릴 때 `validationQuery`로 검증 | false |
 | `testWhileIdle` | 유휴 상태에서도 정리 스레드가 주기적으로 검증(+`maxAge` 체크) — **이게 켜져 있어야 정리 스레드 자체가 돈다** | false |
 | `testOnReturn` | 반납할 때 검증 | false |
 | `validationQuery` | 검증에 쓰는 SQL | - |
 | `validationInterval` | 같은 커넥션을 이 시간(ms) 이내에 또 검증하지 않음(중복 검증 방지) | 3000 |
+| `validationQueryTimeout` | 검증 쿼리에 거는 문장 타임아웃(초). **`oracle.jdbc.ReadTimeout`보다 짧으면 `ReadTimeout`을 무력화하므로 설정하지 않는다**(⚠️ 10.2.2-9) | -1(타임아웃 없음) |
+| `numTestsPerEvictionRun` | Tomcat 풀에서는 정리 로직이 읽지 않는 값 — 설정해도 효과 없음(⚠️ 10.2.2-13) | - |
 | `timeBetweenEvictionRunsMillis` | 정리 스레드 실행 주기(ms) | 5000 |
 | `minEvictableIdleTimeMillis` | 이 시간(ms) 이상 유휴면 제거 대상 (단 `minIdle` 아래로는 안 줄어듦) | 60000 |
 | `removeAbandoned` | 오래 반납 안 된(사용 중) 커넥션을 강제 회수할지 | false |
 | `removeAbandonedTimeout` | 위 강제 회수 판단 기준 시간(초) | 60 |
-| `connectionProperties` | 드라이버 레벨 프로퍼티(세미콜론 구분). Oracle의 경우 `oracle.net.CONNECT_TIMEOUT`/`READ_TIMEOUT` 등 | - |
+| `connectionProperties` | 드라이버 레벨 프로퍼티(세미콜론 구분). Oracle의 경우 `oracle.net.CONNECT_TIMEOUT`/`oracle.jdbc.ReadTimeout` 등 | - |
 
 #### 10.2.2 핵심 동작 원리 — 알아두면 좋은 함정들
 
-1. **`maxIdle`은 기대만큼 즉시 작동하지 않는다.**
-   Tomcat JDBC Pool 소스(`ConnectionPool.returnConnection()`)를 보면, 반납 시 유휴 개수가 `maxIdle`을 넘어도 **정리 스레드(`timeBetweenEvictionRunsMillis > 0`)가 켜져 있으면 그 자리에서 안 닫고 그냥 유휴 큐에 넣는다.** 백그라운드 정리 스레드(`checkIdle`)도 `maxIdle` 초과 자체는 검사하지 않고 `minIdle`과 유휴 시간만 본다. 즉 `testWhileIdle`을 쓰는(=사실상 거의 항상 그런) 일반적인 설정에서는 `maxIdle`이 유휴 개수를 실질적으로 강제하지 않는다.
+1. **`maxIdle`은 기대만큼 즉시 작동하지 않는다 — 딱 한 지점에서만, 그것도 조건부로 작동한다.**
+   `maxIdle`이 실제로 힘을 쓰는 곳은 `ConnectionPool.returnConnection()`, 딱 한 줄뿐이다:
+   ```java
+   if (((idle.size()>=poolProperties.getMaxIdle()) && !poolProperties.isPoolSweeperEnabled())
+           || (!idle.offer(con))) {
+       release(con);   // 유휴 큐에 안 넣고 그 자리에서 즉시 닫음
+   }
+   ```
+   반납 시점에 유휴 개수가 `maxIdle` 이상이고 **동시에 `isPoolSweeperEnabled()`가 false일 때만** 그 자리에서 닫는다. 문제는 `isPoolSweeperEnabled()`의 조건이 생각보다 넓다는 것:
+   ```java
+   boolean timer = getTimeBetweenEvictionRunsMillis() > 0;
+   boolean result = timer && (isRemoveAbandoned() && getRemoveAbandonedTimeout() > 0);
+   result = result || (timer && getSuspectTimeout() > 0);
+   result = result || (timer && isTestWhileIdle());
+   result = result || (timer && getMinEvictableIdleTimeMillis() > 0);
+   result = result || (timer && getMaxAge() > 0);
+   ```
+   `timeBetweenEvictionRunsMillis > 0`이면서 `testWhileIdle`/`minEvictableIdleTimeMillis`/`maxAge`/`removeAbandoned`/`suspectTimeout` 중 **하나라도** 켜져 있으면 이미 `true`다. 이 문서에서 권장하는 설정들은 전부 이 중 하나 이상을 쓰므로, **실무에서는 거의 항상 `isPoolSweeperEnabled()=true`가 되어 `maxIdle`이 반납 시점에 사실상 작동하지 않는다.**
+   백그라운드 정리 스레드(`checkIdle()`)도 `maxIdle`을 아예 참조하지 않는다 — 루프 조건이 `idle.size() >= minIdle`뿐이라, 정리 스레드가 유휴 개수를 `maxIdle`까지 능동적으로 줄이는 경로 자체가 없다. 즉 `maxIdle`은 (위 좁은 예외 조건을 만족하지 않는 한) **사실상 죽은 파라미터**에 가깝다 — 유휴 커넥션 수를 실제로 제한하고 싶다면 `minIdle`을 낮추고 `minEvictableIdleTimeMillis`/`maxAge`로 청소하는 쪽을 봐야 한다.
+   참고로 설정 로딩 시 `maxIdle > maxActive`이면 자동으로 `maxActive` 값으로 잘리고 경고 로그가 남는다(`checkPoolConfiguration()`).
 
 2. **진짜 "바닥"은 `minIdle`이다.**
-   백그라운드 정리는 유휴 개수가 `minIdle`보다 많을 때만 동작하고, `minIdle`에 도달하면 멈춘다. 즉 `minIdle`개의 커넥션은 **아무리 오래 유휴 상태여도 `minEvictableIdleTimeMillis`로 정리되지 않고 무기한 보호받는다.** 트래픽이 드문 datasource에서 `minIdle > 0`으로 두면, 그 커넥션들이 방치되다 조용히(네트워크 이슈 등으로 TCP RST 없이) 죽어도 아무도 정리해주지 않는다는 뜻이다.
+   백그라운드 정리는 유휴 개수가 `minIdle`보다 많을 때만 동작하고, `minIdle`에 도달하면 멈춘다. 즉 `minIdle`개의 커넥션은 **아무리 오래 유휴 상태여도 `minEvictableIdleTimeMillis`로 정리되지 않고 무기한 보호받는다.** 트래픽이 드문 datasource에서 `minIdle > 0`으로 두면, 그 커넥션들이 방치되다 조용히(네트워크 이슈 등으로 TCP RST 없이) 죽어도 시간 기반 청소로는 정리되지 않는다는 뜻이다 (단, `testWhileIdle`의 검증 기반 청소는 별개 — 7번 참고).
 
 3. **`maxAge`는 세 곳에서 체크된다 — 빌릴 때 / 반납할 때 / 유휴 중 주기적으로.**
    `timeBetweenEvictionRunsMillis`가 0보다 크면, 정리 스레드가 유휴 커넥션에 대해서도 주기적으로 "지금 − 생성 시각 > `maxAge`"를 확인해 재연결한다 — **borrow가 전혀 없어도 백그라운드에서 알아서 갱신된다.** 다만 이건 "개수를 줄이는 것"이 아니라 "그 자리에서 내용물만 교체"하는 것이라 풀 크기는 그대로다.
@@ -1735,10 +1756,76 @@ connection_properties = "oracle.net.CONNECT_TIMEOUT=15000;oracle.net.READ_TIMEOU
    둘 다 있어야 완전하다. `maxAge`만 있으면 안 쓰는 커넥션도 영원히 살아남아 DB 세션을 계속 점유한다. `minEvictableIdleTimeMillis`만 있고 `minIdle > 0`이면, 그 바닥만큼은 여전히 무기한 방치된다.
 
 5. **검증(`testOnBorrow`/`testWhileIdle`)은 `connectionProperties`의 타임아웃이 없으면 무방비다.**
-   죽은(응답 없는) 커넥션에 검증 쿼리를 날리면, `oracle.net.READ_TIMEOUT` 같은 드라이버 레벨 타임아웃이 없는 한 OS의 TCP 재전송이 끝날 때까지(십수 분) 무한정 대기할 수 있다. 이 대기는 `maxWait`으로 막지 못한다 — `maxWait`은 "풀이 꽉 차서 대기"하는 경우에만 적용되고, "검증 쿼리 응답을 기다리는" 경우엔 적용되지 않는다.
+   죽은(응답 없는) 커넥션에 검증 쿼리를 날리면, `oracle.jdbc.ReadTimeout` 같은 드라이버 레벨 타임아웃이 없는 한 OS의 TCP 재전송이 끝날 때까지(십수 분) 무한정 대기할 수 있다. 이 대기는 `maxWait`으로도 막지 못한다 — 이유는 아래 6번 참고.
+
+6. **`maxWait`은 "체크포인트" 방식이라, 이미 진행 중인 블로킹 호출은 끊어주지 못한다.**
+   `borrowConnection()`은 호출 시작 시점에 데드라인을 한 번 계산해두고, 이후 루프가 **다음 시도를 시작하기 직전/직후**에만 "예산이 남았나"를 확인한다(`idle.poll(timetowait)` 호출 부분). 반면 `testOnBorrow`/`testWhileIdle`의 검증 쿼리 실행(`con.validate(...)`)은 타임아웃 래퍼가 전혀 없는 순수 동기 호출이다 — 한 번 그 안에 들어가면 그 호출이 리턴(성공이든 예외든)할 때까지 스레드는 그대로 갇혀있고, `maxWait`을 확인할 타이밍 자체가 없다.
+   그래서 죽은 커넥션의 검증이 예를 들어 16분 걸려도 결국 **성공**으로 끝나버리면, `maxWait`은 단 한 번도 개입하지 못한 채 "느린 성공"으로 종료된다. 반대로 그 16분짜리 검증이 **실패**로 끝났다면, 리턴 직후 다음 `idle.poll()` 시도에서 남은 예산이 이미 바닥났음을 확인하고 그제서야 `PoolExhaustedException`이 났을 것이다. 즉 `maxWait`은 "새 시도를 시작해도 되는가"만 판단할 뿐, "이미 시작된 시도를 강제로 끊는" 능력은 없다 — 이걸 할 수 있는 건 소켓 읽기 타임아웃 `oracle.jdbc.ReadTimeout`뿐이다(`oracle.net.CONNECT_TIMEOUT`은 TCP 연결 단계만 제한한다).
+
+7. **`minIdle`의 보호는 "시간 기반 청소"에만 적용된다 — "검증 실패로 인한 폐기"는 막지 못한다.**
+   Tomcat 소스를 보면 `checkIdle()`(`minEvictableIdleTimeMillis` 기반)은 `idle.size() >= minIdle`일 때만 도는 반면, `testAllIdle()`(`testWhileIdle` 기반)의 실패 처리는 다르다:
+   ```java
+   boolean release = !reconnectIfExpired(con) || !con.validate(PooledConnection.VALIDATE_IDLE);
+   if (release) { unlocked.remove(); release(con); }   // minIdle 검사 없음
+   ```
+   `minIdle` 검사를 전혀 하지 않고, 검증에 실패하면 그게 마지막 남은 바닥 커넥션이어도 즉시 폐기한다. 즉 **2번 함정("minIdle 바닥은 무기한 방치된다")이 실제로 문제가 되려면, 그 좀비 커넥션이 검증조차 통과(또는 무한정 블로킹)해야 한다.** `oracle.jdbc.ReadTimeout`이 설정돼 있어서 `testWhileIdle`의 검증이 유한 시간 안에 실패로 확정될 수 있다면, `minIdle > 0`이어도 좀비는 `timeBetweenEvictionRunsMillis` 주기마다 자동으로 걸러진다 — 재시작 없이.
+
+8. **`testWhileIdle=false`여도 `maxAge`의 백그라운드 갱신은 동작한다 — 단 실제 유효성 검증은 하지 않는다.**
+   정리 스레드(`PoolCleaner.run()`)의 실제 분기:
+   ```java
+   if (pool.getPoolProperties().isTestWhileIdle()) {
+       pool.testAllIdle(false);   // 검증 쿼리 실행 + maxAge 체크
+   } else if (pool.getPoolProperties().getMaxAge() > 0) {
+       pool.testAllIdle(true);    // maxAge 체크만, 검증 쿼리는 생략
+   }
+   ```
+   `testWhileIdle`이 꺼져 있어도 `maxAge > 0`이면 나이 기반 갱신은 계속 돈다. `testWhileIdle`이 추가로 주는 건 "실제로 `validationQuery`를 날려서 살아있는지 확인"하는 것 — 나이와 무관하게 갑자기 죽은 커넥션을 잡아내는 역할이다. 둘은 서로 다른 결함을 잡는다: `maxAge`는 "오래돼서 상했을 가능성"에 대한 맹목적 갱신이고, `testWhileIdle`은 "진짜 죽었는지"에 대한 확인이다.
+
+9. **`validationQueryTimeout`이 `oracle.jdbc.ReadTimeout`보다 짧으면 검증 단계에서 `ReadTimeout`이 무력화된다 — 같이 쓰지 말고 `validationQueryTimeout`은 설정하지 않는다.**
+   `validationQueryTimeout`(초)은 검증 쿼리에 `Statement.setQueryTimeout()`을 거는 설정이다. 미설정이면 기본값 -1이라 쿼리 타임아웃이 걸리지 않는다(Tomcat 풀은 0보다 클 때만 호출하고, MI도 XML에 없으면 풀에 값을 넘기지 않는다). 값을 지정하면 문장 타임아웃이 소켓 읽기 타임아웃보다 **먼저 만료**될 수 있는데, 그러면 드라이버가 취소 신호를 보낸 뒤 그 응답을 읽고 이때는 읽기 타임아웃이 적용되지 않아 검증이 끝나지 않는다.
+   시험(Oracle ojdbc8 19.23 / XE 21c, 패킷을 조용히 버리는 프록시, 낡은 유휴 커넥션을 빌릴 때의 검증):
+
+   | `oracle.jdbc.ReadTimeout` | `validationQueryTimeout` | 결과 |
+   |---|---|---|
+   | 20초 | 5초 | 40초 상한까지 끝나지 않음 |
+   | 20초 | 0(미설정) | 20.08초에 끝남 |
+   | 3초 | 5초 | 3.07초에 끝남 |
+   | 20초 | 30초 | 20.07초에 끝남 |
+
+   정리 스레드의 `testWhileIdle` 검증도 같은 규칙이다(미설정이면 정리 스레드가 약 `ReadTimeout`에 풀려나고, 5초로 두면 계속 멈춰 있었다).
+   → **규칙**: `validationQueryTimeout`은 삭제(또는 0)하거나, 반드시 `oracle.jdbc.ReadTimeout`(초 환산)보다 길게 둔다. 이 값은 "DB가 바빠서 느린 쿼리"를 막는 소프트 타임아웃이지만, 죽은 소켓에서는 취소 신호가 닿지 않아 도움이 안 되고 오히려 `ReadTimeout`을 가린다.
+
+10. **검증 실패한 커넥션 하나 때문에 `getConnection()`이 바로 실패하지는 않는다 — 풀 자체에 재시도 루프가 있다.**
+    `borrowConnection()`의 최상위 루프:
+    ```java
+    while (true) {
+        if (con != null) {
+            PooledConnection result = borrowConnection(now, con, username, password);
+            if (result != null) { return result; }
+        }
+        ...
+        con = idle.poll(timetowait, TimeUnit.MILLISECONDS);
+    }
+    ```
+    `testOnBorrow` 검증에 실패한 커넥션은 폐기되고, **같은 `getConnection()` 호출 안에서 자동으로 다음 유휴 커넥션(또는 신규 생성)을 재시도**한다. 좀비 커넥션을 뽑았다고 곧바로 애플리케이션에 에러가 가는 게 아니라, `maxWait` 예산이 남아있는 한 "느리지만 성공"으로 끝날 수 있다. 10.3절의 커넥터 `connection_retry_count`는 이 풀 내부 재시도가 전부 소진되어 `getConnection()` 자체가 완전히 실패했을 때 작동하는 2차 안전망이다.
+
+11. **`oracle.net.READ_TIMEOUT`은 이 환경(ojdbc8 19.23)에서 효과가 없었다 — `oracle.jdbc.ReadTimeout`을 쓴다.**
+    응답 없는 소켓 시험에서 `oracle.net.READ_TIMEOUT`은 접속(로그온) 단계도, 이미 접속된 세션의 읽기도 끊지 못했다(10분=600000ms 설정이 16분 넘게 대기). 같은 시험에서 `oracle.jdbc.ReadTimeout`은 설정값 근처에서 끊었다(접속 단계 3.1초, 연결된 세션 3.0초). `oracle.net.CONNECT_TIMEOUT`은 TCP 연결 단계만 제한한다(접속 후 응답이 없는 로그온은 못 끊는다). 값의 단위는 모두 ms다. 운영 반영 전에는 `jdbc-diag timeout-check --live`로 해당 DB·드라이버 버전에서 확인한다.
+
+12. **풀 정리 스레드는 JVM당 하나다 — 한 풀의 멈춤이 같은 MI의 모든 데이터소스의 정리를 멈춘다.**
+    Tomcat 풀의 정리 스레드(`Tomcat JDBC Pool Cleaner`)는 정적 `Timer`라서 모든 풀이 하나를 공유한다. 정리 스레드가 죽은 연결의 검증(`testWhileIdle`)이나 닫기(`maxAge` 재연결, 방치 연결 회수)에서 소켓 읽기에 멈추면 그 연결의 락을 쥔 채로 있고, 그 연결을 빌리려는 요청은 `PooledConnection.lock`에서 같이 대기하며 **다른 데이터소스의 `maxAge`·유휴 정리·검증도 멈춘다.** 스레드 덤프에서는 정리 스레드가 `PooledConnection.validate` 또는 `T4CConnection.logoff`에서 `RUNNABLE`(또는 `BLOCKED`)이고 요청 스레드가 `PooledConnection.lock`에서 `park`된 모습으로 보인다. `oracle.jdbc.ReadTimeout`이 이 멈춤의 길이를 설정값으로 제한한다(단 9번 규칙을 지킬 때).
+
+13. **`maxAge`는 연결을 제거하지 않고 재연결(닫기+접속)한다 — 이것도 네트워크 작업이다.**
+    `maxAge`가 지난 유휴 연결은 정리 스레드(또는 빌릴 때)가 닫고 새로 맺는다(제거가 아니라 교체). 이 닫기·접속이 죽은 소켓에서 멈출 수 있다(12번). `minEvictableIdleTimeMillis`가 `maxAge`보다 길면 유휴 연결은 제거되기 전에 재연결부터 거친다. 연결을 유지할 필요가 없다면 `minEvictableIdleTimeMillis`를 `maxAge`보다 짧게 두어 재연결 없이 바로 제거되게 하는 편이 낫다(시험: `minIdle=0`이면 `maxAge`에 재연결 1회 뒤 `minEvictableIdleTimeMillis`에 제거, `minIdle>0`이면 `maxAge`마다 재연결을 반복하며 제거되지 않음). 참고로 `numTestsPerEvictionRun`은 Tomcat 풀의 정리 로직이 읽지 않는 값이라 설정해도 효과가 없다(정리는 유휴 연결 전체를 순회한다).
+
+14. **`removeAbandonedTimeout`보다 `oracle.jdbc.ReadTimeout`이 훨씬 짧아야 한다.**
+    SQL 실행 중 소켓 읽기가 멈춘 연결을 `removeAbandonedTimeout` 시점에 정리 스레드가 회수하려 하면, `close()`가 요청 스레드가 쥔 연결 락(`T4CConnection` 모니터)을 기다리며 정리 스레드가 `BLOCKED`로 굳고 12번 현상이 JVM 전체로 번진다(시험 확인, 900초 설정). `oracle.jdbc.ReadTimeout`이 `removeAbandonedTimeout`보다 훨씬 짧으면 읽기가 먼저 오류로 끝나 회수 경로에 들어가지 않는다. 또 `logAbandoned=true`는 빌릴 때마다 스택을 캡처하는 비용이 있다.
 
 **실제로 관측된 장애 패턴**: 호출 빈도가 낮은(예: 1시간에 1회) 해외 DB datasource에서, `minIdle > 0`으로 유휴 커넥션이 오래 방치되다 네트워크 순단으로 조용히 끊기고, 다음 호출 시 `testOnBorrow` 검증 쿼리가 죽은 소켓에서 응답을 기다리며 수십 분간 멈춘 뒤에야 성공하는 사례가 있었다. 아래 10.2.3의 "저빈도/불안정 네트워크" 프로파일과 10.3절의 커넥터 재시도 설정이 이 증상에 대한 대응이다.
 
+**진단 팁**: 이 증상은 보통 **"특정 인스턴스 하나에서만, 재시작 전까지 반복적으로"** 나타난다. DB나 공용 네트워크 구간 자체의 문제였다면 같은 자원을 공유하는 다른 인스턴스에서도 똑같이 나타났어야 하기 때문이다. 한 인스턴스에서만 며칠씩 반복된다면, 그 인스턴스의 풀 안에 정리되지 않은 좀비 커넥션이 상주하고 있다는 강한 신호다 — 실제로 해당 인스턴스를 재시작(풀 전체 리셋, 모든 물리 커넥션 강제 재생성)하자 즉시 해소된 사례로 확인됐다. 반대로 재시작으로도 해결이 안 된다면 이 원인(좀비 커넥션)은 아니라고 봐야 한다.
+
+**추가 관측 (2026-10, 모니터 로그)**: 호스트→DB 구간에 약 1분 반~2분짜리 일시 정체가 생기자, 같은 시각에 모든 데이터소스의 점검이 100초 안팎 멈췄다가 풀렸다(TCP 재전송 백오프 시점과 일치). 이때 요청은 정리 스레드가 쥔 `PooledConnection.lock`에서 대기했고(12번), 정체 뒤 12시간 된 연결이 그대로 쓰였다 — 연결이 영구적으로 죽은 것이 아니라 일시 정체였다. `oracle.jdbc.ReadTimeout`을 걸었어도 `validationQueryTimeout`이 남아 있던 풀에서는 정리 스레드가 설정값에 풀려나지 못한 것으로 보인다(9번).
 #### 10.2.3 상황별 권장 설정
 
 **자주 호출되는 안정적인 datasource**
@@ -1747,7 +1834,8 @@ max_active = 50
 max_idle = 3
 min_idle = 3
 max_age = 7200000                 # 2시간 — 보험 성격, 재사용을 방해하지 않을 정도로 넉넉하게
-connection_properties = "oracle.net.CONNECT_TIMEOUT=15000;oracle.net.READ_TIMEOUT=60000"
+connection_properties = "oracle.net.CONNECT_TIMEOUT=15000;oracle.jdbc.ReadTimeout=60000"
+# validation_query_timeout 은 설정하지 않는다 (ReadTimeout 무력화 방지, 10.2.2-9)
 ```
 자주 쓰여서 `minIdle`로 보호되는 커넥션도 실사용으로 계속 검증되니 위험이 낮다. `maxAge`/타임아웃은 야간·주말처럼 트래픽이 뜸한 구간에 대비한 안전망이다.
 
@@ -1758,9 +1846,24 @@ max_idle = 0
 min_idle = 0                      # 핵심 — 이게 있어야 min_evictable_idle_time_millis가 완전히 비울 수 있음
 max_age = 300000                  # 5분
 min_evictable_idle_time_millis = 600000   # 10분 — 호출 간격이 이보다 길면 매번 새 커넥션
-connection_properties = "oracle.net.CONNECT_TIMEOUT=15000;oracle.net.READ_TIMEOUT=60000"
+connection_properties = "oracle.net.CONNECT_TIMEOUT=15000;oracle.jdbc.ReadTimeout=60000"
+# validation_query_timeout 은 설정하지 않는다 (ReadTimeout 무력화 방지, 10.2.2-9)
 ```
 호출 간격이 `min_evictable_idle_time_millis`보다 길면, 다음 호출 전에 풀이 항상 완전히 비워져서 매번 새 커넥션을 맺게 된다 — 죽은 유휴 커넥션을 재사용할 조건 자체가 사라진다. `min_idle=0`이 없으면(즉 기존처럼 `minIdle > 0`이면) 이 효과를 볼 수 없다.
+
+**워밍 커넥션은 유지하면서 자가치유도 원하는 경우 (`minIdle > 0` + 검증 기반 청소)**
+```toml
+max_active = 50
+max_idle = 3
+min_idle = 3                      # 상시 유지 — 매번 재연결하는 비용을 피함
+max_age = 7200000                 # 2시간 — 보험 성격
+test_while_idle = true            # 필수 — 꺼지면 9번 방식(검증 없는 maxAge만 도는 것)으로 축소됨
+time_between_eviction_runs_millis = 30000
+connection_properties = "oracle.net.CONNECT_TIMEOUT=15000;oracle.jdbc.ReadTimeout=60000"  # 필수 — validation_query_timeout 은 설정하지 않는다(10.2.2-9)
+```
+`minIdle`은 "시간 기반" 청소(`minEvictableIdleTimeMillis`)만 막을 뿐, "검증 실패 기반" 청소(`testWhileIdle`)는 막지 않는다(10.2.2-7). 따라서 `oracle.jdbc.ReadTimeout`이 설정돼 있으면, `minIdle`로 보호되는 바닥 커넥션이 죽어도 `timeBetweenEvictionRunsMillis` 주기마다 자동으로 발견되어 최대 `oracle.jdbc.ReadTimeout` 시간 안에 폐기·재생성된다 — 재시작 없이 자가치유된다.
+
+위 "저빈도/불안정 네트워크" 프로파일과의 차이: 그쪽은 매번 재연결하는 대신 좀비가 아예 쌓일 시간을 안 주는 방식이고, 이쪽은 평소엔 커넥션을 계속 유지해 재연결 오버헤드가 없는 대신, 좀비가 생겼을 때 그 순간(다음 검증 주기 도달 시)의 청소 비용(최대 `oracle.jdbc.ReadTimeout`만큼의 지연)을 치른다. **`oracle.jdbc.ReadTimeout`/`test_while_idle` 없이 이 프로파일만 쓰는 건 원래 장애를 일으킨 그 조합이므로 절대 금지.**
 
 ### 10.3 커넥션 획득 재시도 / SQL 응답 타임아웃 (`connection_retry_count` 등)
 
@@ -1776,25 +1879,28 @@ connection_read_timeout_ms: 60000
 |------|------|
 | `connection_retry_count` | `getConnection()`이 `SQLException`을 던지면, 이 횟수만큼 추가로 재시도한다(총 시도 횟수 = 1 + 이 값). 재시도할 때마다 새 커넥션을 얻으려 시도하므로, 죽은 커넥션 하나 때문에 전체 요청이 실패하는 걸 막아준다. |
 | `connection_retry_interval_ms` | 재시도 사이 고정 대기 시간. |
-| `connection_read_timeout_ms` | 커넥션을 **성공적으로 얻은 뒤** `Connection.setNetworkTimeout()`으로 적용된다. 그 커넥션으로 실행하는 SQL이 이 시간 안에 응답이 없으면 `SQLException`으로 실패 처리된다. |
+| `connection_read_timeout_ms` | 커넥션을 **성공적으로 얻은 뒤** `Connection.setNetworkTimeout()`으로 적용된다. 그 커넥션으로 실행하는 SQL이 이 시간 안에 응답이 없으면 `SQLException`으로 실패 처리된다. **풀에 반납하기 직전에 원래 값(데이터소스의 `oracle.jdbc.ReadTimeout` 등)으로 되돌린다**(아래 참고). |
 
 ⚠️ **`connection_retry_count`만으로는 부족하다 — datasource 자체의 타임아웃 설정이 반드시 함께 있어야 한다.**
 
 `getConnection()`이 호출한 순간부터 응답 없는 소켓에서 멈춰버리면(예: `testOnBorrow` 검증 쿼리가 죽은 유휴 커넥션에서 대기), 이 재시도 루프는 그 호출이 **끝나야만** 다음 시도로 넘어갈 수 있다. 즉 `getConnection()` 자체가 몇 분이고 안 끝나면, 재시도 횟수를 아무리 늘려도 소용이 없다. 그래서 datasource 정의(`deployment.toml` 또는 `datasources.xml`)의 `connectionProperties`에 Oracle 드라이버 레벨 타임아웃을 **반드시 같이 설정**해야 한다.
 
 ```xml
-<connectionProperties>oracle.net.CONNECT_TIMEOUT=15000;oracle.net.READ_TIMEOUT=60000</connectionProperties>
+<connectionProperties>oracle.net.CONNECT_TIMEOUT=15000;oracle.jdbc.ReadTimeout=60000</connectionProperties>
 ```
 
 - `oracle.net.CONNECT_TIMEOUT`: 새 물리 커넥션을 맺는 단계(TCP 핸드셰이크) 자체가 멈추는 것을 제한한다.
-- `oracle.net.READ_TIMEOUT`: `getConnection()` 내부에서 일어나는 검증 쿼리(`testOnBorrow`/`testWhileIdle`)를 포함해, 그 커넥션의 **모든** 소켓 읽기에 적용된다 — 이게 없으면 위에서 설명한 "재시도 루프에 진입도 못 하는" 상황을 막을 수 없다.
-- `connection_read_timeout_ms`(커넥터 설정)는 이 datasource 레벨 `READ_TIMEOUT`을 대체하지 않는다. 전자는 "커넥션을 얻은 뒤 이 커넥터가 실행하는 SQL"에만 적용되고, 후자는 "커넥션을 얻는 과정 자체"까지 포함해 더 넓게 적용된다. 둘 다 설정하는 것을 권장한다.
+- `oracle.jdbc.ReadTimeout`: `getConnection()` 내부에서 일어나는 검증 쿼리(`testOnBorrow`/`testWhileIdle`)를 포함해, 그 커넥션의 **모든** 소켓 읽기에 적용된다 — 이게 없으면 위에서 설명한 "재시도 루프에 진입도 못 하는" 상황을 막을 수 없다.
+- ⚠️ **`oracle.net.READ_TIMEOUT`은 쓰지 않는다** — 이 환경에서는 접속 단계·연결된 세션 모두 끊지 못했다(10.2.2-11). 위 `oracle.jdbc.ReadTimeout`(ms)을 쓴다.
+- ⚠️ **`validationQueryTimeout`은 설정하지 않는다**(또는 `ReadTimeout`보다 길게) — 짧으면 검증 단계에서 `ReadTimeout`이 무력화된다(10.2.2-9). `ReadTimeout`은 이 datasource에서 가장 오래 걸리는 정상 쿼리보다 길게, `removeAbandonedTimeout`보다는 훨씬 짧게 둔다(10.2.2-14).- `connection_read_timeout_ms`(커넥터 설정)는 이 datasource 레벨 `oracle.jdbc.ReadTimeout`을 대체하지 않는다. 전자는 "커넥션을 얻은 뒤 이 커넥터가 실행하는 SQL"에만 적용되고, 후자는 "커넥션을 얻는 과정 자체"까지 포함해 더 넓게 적용된다. 둘 다 설정하는 것을 권장한다.
+- **둘 다 설정했을 때 적용되는 값**: 같은 소켓의 읽기 타임아웃이므로 **나중에 설정한 쪽이 이긴다.** 커넥터는 연결을 얻은 뒤에 `setNetworkTimeout()`을 호출하므로, 그 연결에서 실행하는 SQL에는 데이터소스 값이 아니라 `connection_read_timeout_ms`가 적용된다(어느 쪽이 더 작든 상관없음). 연결을 맺는 단계(접속·로그온)와 풀의 검증은 데이터소스 값만 적용된다. (Oracle ojdbc8 19.23 / XE 21c 시험: 데이터소스 3초 + 커넥터 8초 → 8.0초에 끊김, 데이터소스 8초 + 커넥터 3초 → 3.0초에 끊김)
+- **반납 시 원복**: Tomcat 풀은 반납할 때 `setNetworkTimeout()` 값을 되돌리지 않아, 커넥터가 건 값이 물리 커넥션에 남아 같은 데이터소스를 쓰는 다음 요청과 풀의 검증(`testOnBorrow`/`testWhileIdle`)이 그 값을 물려받는다(시험: 3초를 걸고 반납한 연결이 데이터소스 값 20초가 아니라 3.0초에 끊김). 그래서 커넥터는 값을 걸기 직전에 `getNetworkTimeout()`으로 원래 값을 기억해 두었다가 반납 직전(`autoCommit` 복구 후, `close()` 전)에 되돌린다. 원래 값을 읽을 수 없는 드라이버(`getNetworkTimeout()` 미지원)에서는 되돌리지 않는다. 원복에 실패하면 WARN 로그(`setNetworkTimeout(...ms) restore before returning to pool failed`)만 남긴다.
 
 **권장 조합** (호출 빈도가 낮고 네트워크가 불안정한 datasource):
 ```
 minIdle=0, maxIdle=0   (datasource) — 유휴 커넥션을 오래 남겨두지 않음
 maxAge=300000          (datasource) — 살아있는 동안도 5분마다 갱신
-oracle.net.CONNECT_TIMEOUT=15000, READ_TIMEOUT=60000  (datasource)
+oracle.net.CONNECT_TIMEOUT=15000, oracle.jdbc.ReadTimeout=60000  (datasource)
 connection_retry_count=8, connection_retry_interval_ms=500  (이 커넥터)
 ```
 
