@@ -36,6 +36,8 @@ public class JdbcConfigLoader {
     private static final Pattern NAMED_PARAM_PATTERN =
             Pattern.compile("(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)");
 
+    /** 커넥터의 JdbcConfigDefaults.DEFAULT_CONNECTION_READ_TIMEOUT_MS 와 같은 값 (0 = 제한 없음) */
+    public static final long DEFAULT_CONNECTION_READ_TIMEOUT_MS = 0L;
     private static final Set<String> VALID_ZONE_STRATEGIES =
             Set.of("UTC", "SYSTEM", "FIXED");
 
@@ -103,6 +105,10 @@ public class JdbcConfigLoader {
         }
         if (config.getStopOnRowError() == null) {
             config.setStopOnRowError(true);
+        }
+        // connection_read_timeout_ms: 미설정/음수 → 기본값(0 = 제한 없음). 0 은 "비활성"이라는 유효한 값이다.
+        if (config.getConnectionReadTimeoutMs() == null || config.getConnectionReadTimeoutMs() < 0) {
+            config.setConnectionReadTimeoutMs(DEFAULT_CONNECTION_READ_TIMEOUT_MS);
         }
 
         List<OperationConfig> ops = config.getOperations();

@@ -1,0 +1,22 @@
+# (MSSQL) TC099: 타임아웃 미설정 + 4초 SELECT → 앞선 API 의 1초 값을 물려받지 않아야 함
+api_name: read_timeout_mssql_slow_unset
+
+target_system_key: SST0002_MSSQL
+target_system_name: SST0002_MSSQL
+target_jndi_name: jdbc/SST0002
+
+stop_on_operation_error: true
+stop_on_row_error: true
+
+data_record_path: /operations
+
+operations:
+  - operation_name: sel_slow
+    action_type: SELECT
+    data_record: data
+    commit_action: COMMIT
+    commit_scope: ALL
+    sql: |
+      WAITFOR DELAY '00:00:04'; SELECT 1 AS R
+    fields:
+      - { data_field: R, param: R, type: INT }

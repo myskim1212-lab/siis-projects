@@ -1,0 +1,22 @@
+# TC098: 10초 타임아웃 + 2초 걸리는 SELECT → 타임아웃이 정상 SQL 을 끊지 않아야 함
+api_name: read_timeout_wide_10s
+
+target_system_key: SST0001_ORACLE
+target_system_name: SST0001_ORACLE
+target_jndi_name: jdbc/SST0001
+
+stop_on_operation_error: true
+stop_on_row_error: true
+
+data_record_path: /operations
+connection_read_timeout_ms: 10000
+operations:
+  - operation_name: sel_slow
+    action_type: SELECT
+    data_record: data
+    commit_action: COMMIT
+    commit_scope: ALL
+    sql: |
+      SELECT DBMS_PIPE.RECEIVE_MESSAGE('SIIS_RT_10S', 2) AS R FROM DUAL
+    fields:
+      - { data_field: R, param: R, type: INT }

@@ -71,6 +71,12 @@ public class JdbcApiConfig {
     @JsonProperty("timestamp_ntz_formats")
     private List<String> timestampNtzFormats;
 
+    /**
+     * 커넥션을 얻은 뒤 Connection.setNetworkTimeout() 으로 적용할 SQL 응답 대기 상한(ms).
+     * 0 = 제한 없음(기본), 음수는 기본값으로 대체된다. 반납 시 원래 값으로 되돌려진다.
+     */
+    @JsonProperty("connection_read_timeout_ms")
+    private Long connectionReadTimeoutMs;
     @JsonProperty("operations")
     private List<OperationConfig> operations;
 
@@ -121,6 +127,8 @@ public class JdbcApiConfig {
     public List<String> getTimestampNtzFormats() { return timestampNtzFormats; }
     public void setTimestampNtzFormats(List<String> timestampNtzFormats) { this.timestampNtzFormats = timestampNtzFormats; }
 
+    public Long getConnectionReadTimeoutMs() { return connectionReadTimeoutMs; }
+    public void setConnectionReadTimeoutMs(Long connectionReadTimeoutMs) { this.connectionReadTimeoutMs = connectionReadTimeoutMs; }
     public List<OperationConfig> getOperations() { return operations; }
     public void setOperations(List<OperationConfig> operations) { this.operations = operations; }
 

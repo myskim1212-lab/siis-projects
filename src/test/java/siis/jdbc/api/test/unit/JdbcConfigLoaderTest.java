@@ -464,6 +464,71 @@ class JdbcConfigLoaderTest {
     }
 
     // ──────────────────────────────────────────────────────────────────────────
+    // connection_read_timeout_ms (커넥션 획득 후 SQL 응답 대기 상한)
+    // ──────────────────────────────────────────────────────────────────────────
+
+    @Test
+    @Order(40)
+    @DisplayName("TC-CL-40: connection_read_timeout_ms 생략 시 기본값 0 (기존 동작과 동일 = 타임아웃 없음)")
+    void testConnectionReadTimeoutDefaultWhenOmitted() {
+        JdbcApiConfig config = load("jdbc/defaults_omitted_config.yaml");
+
+        assertThat(config.getConnectionReadTimeoutMs())
+                .isEqualTo(JdbcConfigLoader.DEFAULT_CONNECTION_READ_TIMEOUT_MS)
+                .isZero();
+    }
+
+    @Test
+    @Order(41)
+    @DisplayName("TC-CL-41: connection_read_timeout_ms 명시값(60000)이 그대로 파싱된다")
+    void testConnectionReadTimeoutExplicitValue() {
+        JdbcApiConfig config = load("jdbc/connection_read_timeout_60000.yaml");
+
+        assertThat(config.getConnectionReadTimeoutMs()).isEqualTo(60000L);
+    }
+
+    @Test
+    @Order(42)
+    @DisplayName("TC-CL-42: connection_read_timeout_ms 음수는 기본값(0)으로 대체된다")
+    void testConnectionReadTimeoutNegativeFallsBackToDefault() {
+        JdbcApiConfig config = load("jdbc/connection_read_timeout_negative.yaml");
+
+        assertThat(config.getConnectionReadTimeoutMs()).isZero();
+    }
+
+    @Test
+    @Order(43)
+    @DisplayName("TC-CL-43: connection_read_timeout_ms=0 은 '비활성'이라는 유효한 명시값이다")
+    void testConnectionReadTimeoutZeroIsValid() {
+        JdbcApiConfig config = load("jdbc/connection_read_timeout_zero.yaml");
+
+        assertThat(config.getConnectionReadTimeoutMs()).isZero();
+    }
+
+    @Test
+    @Order(44)
+    @DisplayName("TC-CL-44: 기능 테스트용 레지스트리 YAML(read_timeout_*)이 모두 유효하고 기대한 타임아웃 값을 가진다")
+    void testReadTimeoutRegistryYamls() {
+        // 기능 테스트(TC096~TC099)가 호출하는 API 의 설정. MI 의 registry/config/jdbc 에 같은 파일을 배치한다.
+        assertThat(load("registry/jdbc/read_timeout_fast_1s.yaml").getConnectionReadTimeoutMs()).isEqualTo(1000L);
+        assertThat(load("registry/jdbc/read_timeout_slow_1s.yaml").getConnectionReadTimeoutMs()).isEqualTo(1000L);
+        assertThat(load("registry/jdbc/read_timeout_wide_10s.yaml").getConnectionReadTimeoutMs()).isEqualTo(10000L);
+        assertThat(load("registry/jdbc/read_timeout_slow_unset.yaml").getConnectionReadTimeoutMs()).isZero();
+    }
+    @Test
+    @Order(45)
+    @DisplayName("TC-CL-45: MSSQL/PostgreSQL 기능 테스트용 레지스트리 YAML(read_timeout_*)이 모두 유효하고 기대한 타임아웃 값을 가진다")
+    void testReadTimeoutRegistryYamlsOtherDatabases() {
+        for (String db : new String[] {"mssql", "postgre"}) {
+            assertThat(load("registry/jdbc/read_timeout_" + db + "_fast_1s.yaml").getConnectionReadTimeoutMs()).isEqualTo(1000L);
+            assertThat(load("registry/jdbc/read_timeout_" + db + "_slow_1s.yaml").getConnectionReadTimeoutMs()).isEqualTo(1000L);
+            assertThat(load("registry/jdbc/read_timeout_" + db + "_wide_10s.yaml").getConnectionReadTimeoutMs()).isEqualTo(10000L);
+            assertThat(load("registry/jdbc/read_timeout_" + db + "_slow_unset.yaml").getConnectionReadTimeoutMs()).isZero();
+        }
+        assertThat(load("registry/jdbc/read_timeout_mssql_fast_1s.yaml").getTargetJndiName()).isEqualTo("jdbc/SST0002");
+        assertThat(load("registry/jdbc/read_timeout_postgre_fast_1s.yaml").getTargetJndiName()).isEqualTo("jdbc/SST0003");
+    }
+    // ──────────────────────────────────────────────────────────────────────────
     // Helper
     // ──────────────────────────────────────────────────────────────────────────
 

@@ -26,7 +26,7 @@ public class TestConfig {
     }
     
     public static String getBaseUrl() {
-        return properties.getProperty("api.base.url", "http://localhost:8290/mi/jdbc/v1/");
+        return System.getProperty("api.base.url", properties.getProperty("api.base.url", "http://localhost:8290/mi/jdbc/v1/"));
     }
     
     public static String getEndpoint(String endpoint) {

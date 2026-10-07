@@ -2058,6 +2058,103 @@ public class FunctionalTestForMssql {
         log.info("TC088 MSSQL - PASSED (FORMATTED_TS={}, OPTIONAL_COL={})", formattedTs, optionalCol);
     }
 
+    // ─────────────────────────────────────────────────────────────────────────
+    // connection_read_timeout_ms : 커넥션 획득 후 setNetworkTimeout 적용, 반납 시 원복 (MSSQL)
+    //
+    // 호출하는 API 의 설정 YAML: src/test/resources/registry/jdbc/read_timeout_mssql_*.yaml
+    // (MI 의 registry/config/jdbc 에 배치: deploy-read-timeout-registry.ps1)
+    // 느린 SQL: WAITFOR DELAY '00:00:04'; SELECT 1 AS R (DB 객체 불필요)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private static final String READ_TIMEOUT_BODY = "{\"operations\":{\"%s\":{\"data\":[{}]}}}";
+
+    private ApiResponse callReadTimeoutApi(String apiName, String operationName) {
+        TestConfig.setEndpoint(apiName + "/dbconnector");
+        endpoint = TestConfig.getEndpoint(endpoint);
+        return apiClient.callApi(endpoint, null, String.format(READ_TIMEOUT_BODY, operationName));
+    }
+
+    @Test
+    @Order(96)
+    @DisplayName("TC096 (MSSQL) - connection_read_timeout_ms(1000) 설정 + 즉시 끝나는 SELECT → 정상 처리")
+    void testReadTimeoutFastSelect() {
+        log.info("Running TC096 (MSSQL) - read timeout configured, fast SELECT");
+
+        ApiResponse response = callReadTimeoutApi("read_timeout_mssql_fast_1s", "sel_fast");
+
+        assertThat(response.isSuccess()).isTrue();
+        assertThat(response.getCode()).isEqualTo("S000");
+        assertThat(response.isOperationSuccess("sel_fast")).isTrue();
+        assertThat(response.getResultRowCount("sel_fast")).isEqualTo(1);
+        assertThat(response.getResultValue("sel_fast", 0, "R").toString()).isEqualTo("1");
+
+        log.info("TC096 (MSSQL) - PASSED");
+    }
+
+    @Test
+    @Order(97)
+    @DisplayName("TC097 (MSSQL) - connection_read_timeout_ms(1000) + 4초 걸리는 SELECT → 타임아웃으로 빠르게 실패")
+    void testReadTimeoutCutsSlowSelect() {
+        log.info("Running TC097 (MSSQL) - read timeout 1s, slow SELECT (4s)");
+
+        long start = System.nanoTime();
+        ApiResponse response = callReadTimeoutApi("read_timeout_mssql_slow_1s", "sel_slow");
+        long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+        log.info("TC097 (MSSQL) elapsed={}ms, status={}", elapsedMs, response.getStatusCode());
+
+        assertThat(response.isSuccess()).isFalse();
+        assertThat(elapsedMs).as("타임아웃(1초)에서 끊겨야 하므로 SQL 실행시간(4초)보다 훨씬 빨리 응답해야 한다").isLessThan(3500);
+
+        log.info("TC097 (MSSQL) - PASSED");
+    }
+
+    @Test
+    @Order(98)
+    @DisplayName("TC098 (MSSQL) - connection_read_timeout_ms(10000)가 SQL(2초)보다 크면 정상 처리")
+    void testReadTimeoutLargerThanSqlDoesNotCut() {
+        log.info("Running TC098 (MSSQL) - read timeout 10s, SELECT takes 2s");
+
+        long start = System.nanoTime();
+        ApiResponse response = callReadTimeoutApi("read_timeout_mssql_wide_10s", "sel_slow");
+        long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+        log.info("TC098 (MSSQL) elapsed={}ms", elapsedMs);
+
+        assertThat(response.isSuccess()).isTrue();
+        assertThat(response.getCode()).isEqualTo("S000");
+        assertThat(response.isOperationSuccess("sel_slow")).isTrue();
+        assertThat(response.getResultValue("sel_slow", 0, "R").toString()).isEqualTo("1");
+        assertThat(elapsedMs).as("SQL 이 실제로 2초 가까이 걸렸어야 한다").isGreaterThanOrEqualTo(1800);
+
+        log.info("TC098 (MSSQL) - PASSED");
+    }
+
+    @Test
+    @Order(99)
+    @DisplayName("TC099 (MSSQL) - 반납 시 원복: 1초 타임아웃을 걸었다 반납한 커넥션을 미설정 API 가 재사용해도 4초 SQL 이 성공한다")
+    void testReadTimeoutRestoredOnReturn() {
+        log.info("Running TC099 (MSSQL) - network timeout restored when connection returns to pool");
+
+        // 1) 1초 타임아웃을 거는 API 를 여러 번 호출해, 풀의 유휴 커넥션 전부가 한 번씩 1초 값을 걸었다 반납되게 한다(풀은 FIFO 로 돌려쓴다)
+        for (int i = 0; i < 15; i++) {
+            ApiResponse fast = callReadTimeoutApi("read_timeout_mssql_fast_1s", "sel_fast");
+            assertThat(fast.isSuccess()).as("사전 호출 %d 회차", i + 1).isTrue();
+        }
+
+        // 2) 타임아웃 미설정 API 로 4초 SQL. 원복이 안 되면 앞선 API 가 남긴 1초 값을 물려받아 1초에 끊긴다.
+        long start = System.nanoTime();
+        ApiResponse response = callReadTimeoutApi("read_timeout_mssql_slow_unset", "sel_slow");
+        long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+        log.info("TC099 (MSSQL) elapsed={}ms", elapsedMs);
+
+        assertThat(response.isSuccess())
+                .as("미설정 API 가 앞선 API 의 1초 타임아웃을 물려받아 끊겼다면 반납 시 원복이 동작하지 않는 것이다")
+                .isTrue();
+        assertThat(response.getCode()).isEqualTo("S000");
+        assertThat(response.getResultValue("sel_slow", 0, "R").toString()).isEqualTo("1");
+        assertThat(elapsedMs).isGreaterThanOrEqualTo(3500);
+
+        log.info("TC099 (MSSQL) - PASSED");
+    }
     private void dbinit() {
         log.info("DB Initialize");
 
