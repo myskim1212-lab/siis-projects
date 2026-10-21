@@ -2155,6 +2155,35 @@ public class FunctionalTestForMssql {
 
         log.info("TC099 (MSSQL) - PASSED");
     }
+    @Test
+    @Order(100)
+    @DisplayName("TC100 (MSSQL) - CUSTOM-LOG-recordcount 헤더 : 앞선 오퍼레이션이 레코드 노드 없음으로 스킵되면 실제 실행된 다음 오퍼레이션 건수 반영")
+    void testRecordCountHeader_leadingSkippedOperationUsesNextExecuted() {
+        log.info("Running TC100 (MSSQL) - Record count header skips operations skipped for missing record node");
+
+        // 운영 SDI_GIWMS_EC_IF_LL3063 재현: 선행 오퍼레이션(SELECT)이 레코드 노드 없음으로 스킵되고
+        // 뒤의 UPSERT만 실행됐는데 헤더가 스킵된 선행 오퍼레이션 기준 "0"으로 기록되던 문제.
+        // upsert_tb_user_v2_mssql: delete → insert → upsert 중 payload에 upsert 노드만 넣어 delete/insert를 스킵시킨다.
+        dbinit();
+
+        TestConfig.setEndpoint("upsert_tb_user_v2_mssql/dbconnector");
+        endpoint = TestConfig.getEndpoint(endpoint);
+        ApiResponse response = apiClient.callApi(endpoint, null, TestDataLoader.loadJson("TC100.json"));
+
+        assertThat(response.isSuccess()).isTrue();
+        // 레코드 노드가 없어 스킵된 오퍼레이션은 응답 operations에서 제외된다
+        assertThat(response.getOperation("delete_tb_user_v2")).as("delete_tb_user_v2는 스킵되어야 함").isNull();
+        assertThat(response.getOperation("insert_tb_user_v2")).as("insert_tb_user_v2는 스킵되어야 함").isNull();
+        assertThat(response.isOperationSuccess("upsert_tb_user_v2")).isTrue();
+        assertThat(response.getOperation("upsert_tb_user_v2").path("requestRecordCount").asInt()).isEqualTo(2);
+
+        String header = response.getHeader("CUSTOM-LOG-recordcount");
+        assertThat(header)
+                .as("스킵된 insert_tb_user_v2(0)가 아니라 실행된 upsert_tb_user_v2의 수신 건수가 반영되어야 함")
+                .isEqualTo("2");
+
+        log.info("TC100 (MSSQL) - PASSED (recordcount header='{}')", header);
+    }
     private void dbinit() {
         log.info("DB Initialize");
 
