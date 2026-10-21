@@ -1,0 +1,8 @@
+# 설정 검증: operations 누락 → No operations defined
+api_name: apitest_invalid_no_operations
+
+target_system_key: SST0001_ORACLE
+target_system_name: SST0001_ORACLE
+target_jndi_name: jdbc/SST0001
+
+data_record_path: /operations

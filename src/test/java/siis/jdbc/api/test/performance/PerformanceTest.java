@@ -362,12 +362,20 @@ public class PerformanceTest {
     @Test
     @Order(11)
     @DisplayName("ST002 - 메모리 누수 감지 (대용량 CLOB/BLOB 반복 50회)")
-    void testMemoryLeakLargeClobBlob() {
+    void testMemoryLeakLargeClobBlob() throws Exception {
         log.info("Running ST002 - Memory Leak Detection (Large CLOB/BLOB × 50회)");
 
-        Runtime runtime = Runtime.getRuntime();
-        runtime.gc();
-        long memBefore = runtime.totalMemory() - runtime.freeMemory();
+        // 커넥터가 실행되는 MI 의 힙을 잰다 (예전에는 이 테스트를 돌리는 JVM 의 힙을 재서 MI 누수를 볼 수 없었다).
+        // MI 에 SIISManagementApi(/mi/monitor/v1/jvminfo) 가 없으면 판정할 수 없으므로 건너뛴다.
+        String jvmInfoUrl = TestConfig.getJvmInfoUrl();
+        Assumptions.assumeTrue(fetchJvmInfo(jvmInfoUrl) != null,
+            "MI jvminfo 를 읽을 수 없어 ST002 를 건너뜀: " + jvmInfoUrl);
+
+        // 워밍업: 클래스 로딩·풀 생성 등 1회성 증가분이 누수로 잡히지 않게 한다
+        for (int i = 0; i < 10; i++) {
+            callApi(EP_DELETE_INSERT, buildDeleteInsertRequest(null, buildUsersWithLargeData(7900 + i, "ST002_W" + i)));
+        }
+        long memBefore = sampleMiHeapUsedAfterGc(jvmInfoUrl);
 
         int failCount = 0;
         for (int i = 0; i < 50; i++) {
@@ -376,20 +384,13 @@ public class PerformanceTest {
             Map<String, Object> req = buildDeleteInsertRequest(null, data);
             ApiResponse res = callApi(EP_DELETE_INSERT, req);
             if (!res.isSuccess()) failCount++;
-
-            if (i % 10 == 0) {
-                runtime.gc();
-                long memCurrent = runtime.totalMemory() - runtime.freeMemory();
-                log.info("ST002 - [{}/50] heapUsed={}MB", i + 1, memCurrent / 1024 / 1024);
-            }
         }
 
-        runtime.gc();
-        long memAfter = runtime.totalMemory() - runtime.freeMemory();
+        long memAfter = sampleMiHeapUsedAfterGc(jvmInfoUrl);
         long memDiff  = memAfter - memBefore;
         long memDiffMB = memDiff / 1024 / 1024;
 
-        log.info("ST002 - memBefore={}MB, memAfter={}MB, diff={}MB, fail={}",
+        log.info("ST002 - MI heap memBefore={}MB, memAfter={}MB, diff={}MB, fail={}",
             memBefore / 1024 / 1024, memAfter / 1024 / 1024, memDiffMB, failCount);
 
         assertThat(failCount).as("대용량 반복 중 %d회 실패", failCount).isEqualTo(0);
@@ -638,6 +639,59 @@ public class PerformanceTest {
     }
 
     /** 단건 사용자 데이터 생성 (대용량 CLOB 포함) */
+    /** MI 의 /mi/monitor/v1/jvminfo 응답. 읽을 수 없으면 null. */
+    private static com.fasterxml.jackson.databind.JsonNode fetchJvmInfo(String url) {
+        try {
+            java.net.http.HttpClient http = java.net.http.HttpClient.newBuilder()
+                .connectTimeout(java.time.Duration.ofSeconds(5)).build();
+            java.net.http.HttpResponse<String> res = http.send(
+                java.net.http.HttpRequest.newBuilder(java.net.URI.create(url))
+                    .timeout(java.time.Duration.ofSeconds(10))
+                    .header("Content-Type", "application/json")
+                    .POST(java.net.http.HttpRequest.BodyPublishers.ofString("{\"action\":\"JVM_INFO\"}"))
+                    .build(),
+                java.net.http.HttpResponse.BodyHandlers.ofString());
+            if (res.statusCode() != 200) return null;
+            com.fasterxml.jackson.databind.JsonNode node =
+                new com.fasterxml.jackson.databind.ObjectMapper().readTree(res.body());
+            return node.path("heap").has("used") ? node : null;
+        } catch (Exception e) {
+            log.warn("jvminfo 조회 실패: {} ({})", url, e.toString());
+            return null;
+        }
+    }
+
+    private static long totalGcCount(com.fasterxml.jackson.databind.JsonNode info) {
+        long sum = 0;
+        for (com.fasterxml.jackson.databind.JsonNode gc : info.path("gc")) {
+            sum += gc.path("collection_count").asLong();
+        }
+        return sum;
+    }
+
+    /**
+     * MI 힙 사용량을 GC 직후에 가깝게 잰다. MI 쪽 GC 를 강제할 수 없으므로 GC 가 한 번 더 일어날 때까지
+     * (최대 30초) 기다린 뒤 5초 동안 1초 간격으로 읽은 값 중 최솟값을 쓴다.
+     */
+    private static long sampleMiHeapUsedAfterGc(String url) throws InterruptedException {
+        com.fasterxml.jackson.databind.JsonNode first = fetchJvmInfo(url);
+        assertThat(first).as("jvminfo 조회 실패: %s", url).isNotNull();
+        long gcBase = totalGcCount(first);
+        for (int i = 0; i < 30; i++) {
+            com.fasterxml.jackson.databind.JsonNode info = fetchJvmInfo(url);
+            if (info != null && totalGcCount(info) > gcBase) break;
+            Thread.sleep(1000);
+        }
+        long min = Long.MAX_VALUE;
+        for (int i = 0; i < 5; i++) {
+            com.fasterxml.jackson.databind.JsonNode info = fetchJvmInfo(url);
+            if (info != null) min = Math.min(min, info.path("heap").path("used").asLong());
+            Thread.sleep(1000);
+        }
+        assertThat(min).as("jvminfo heap.used 를 읽지 못함: %s", url).isLessThan(Long.MAX_VALUE);
+        return min;
+    }
+
     private List<Map<String, Object>> buildUsersWithLargeData(int id, String tag) {
         Map<String, Object> u = buildSingleUser("ID_" + id, tag);
         u.put("USER_DESC", "LARGE_DATA_START: " + "AaBbCcDdEeFf0123456789 ".repeat(150) + " END. tag=" + tag);

@@ -1,0 +1,16 @@
+# 설정 검증: api_name 누락 → Configuration validation failed
+
+target_system_key: SST0001_ORACLE
+target_system_name: SST0001_ORACLE
+target_jndi_name: jdbc/SST0001
+
+data_record_path: /operations
+
+operations:
+  - operation_name: sel
+    action_type: SELECT
+    data_record: data
+    sql: |
+      SELECT 1 AS ONE FROM DUAL
+    fields:
+      - { data_field: ONE, param: ONE, type: INT }

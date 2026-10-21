@@ -1,0 +1,16 @@
+# 설정 검증: 오류 여러 개(jndi 누락 + :NOT_DEFINED) → 한 번에 모두 보고
+api_name: apitest_invalid_multi_error
+
+target_system_key: SST0001_ORACLE
+target_system_name: SST0001_ORACLE
+
+data_record_path: /operations
+
+operations:
+  - operation_name: sel
+    action_type: SELECT
+    data_record: data
+    sql: |
+      SELECT :NOT_DEFINED AS ONE FROM DUAL
+    fields:
+      - { data_field: ONE, param: ONE, type: INT }

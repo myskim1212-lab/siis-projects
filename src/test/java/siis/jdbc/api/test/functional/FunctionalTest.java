@@ -3021,7 +3021,7 @@ public class FunctionalTest {
     // connection_read_timeout_ms : 커넥션 획득 후 setNetworkTimeout 적용, 반납 시 원복
     //
     // 호출하는 API 의 설정 YAML 은 src/test/resources/registry/jdbc/read_timeout_*.yaml 이며,
-    // MI 의 registry/config/jdbc 에 배치해야 한다(deploy-read-timeout-registry.ps1 참고).
+    // MI 의 registry/config/jdbc 에 배치해야 한다(deploy-test-registry.ps1 참고).
     // 느린 SQL 은 DB 객체 없이 DBMS_PIPE.RECEIVE_MESSAGE(pipe, 초) 로 만든다(메시지가 없으면 그 초만큼 대기).
     // ─────────────────────────────────────────────────────────────────────────
 

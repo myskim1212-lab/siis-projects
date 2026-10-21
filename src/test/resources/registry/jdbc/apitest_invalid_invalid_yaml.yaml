@@ -1,0 +1,4 @@
+# 설정 검증: YAML 문법 오류 → Invalid YAML format
+api_name: apitest_invalid_invalid_yaml
+operations:
+  - operation_name: [unclosed

@@ -66,17 +66,28 @@ public class JdbcApiClient {
     }
     
     public ApiResponse callApi(String endpoint, Map<String, Object> requestBody , String requestBodyStr) {
-        String url = baseUrl + endpoint;
-        log.info("Calling API: {}", url);
-        
+        String jsonBody;
         try {
-        	String jsonBody="";
         	if(requestBodyStr==null || requestBodyStr.isEmpty() ) {
         		jsonBody = objectMapper.writeValueAsString(requestBody);
         	}else {
         		jsonBody=requestBodyStr;
         	}
-            
+        } catch (IOException e) {
+            log.error("Request body serialization failed", e);
+            return new ApiResponse(false, -1, null, null, e.getMessage());
+        }
+        return callApiRaw(endpoint, jsonBody);
+    }
+
+    /**
+     * 본문을 가공 없이 그대로 보낸다 (빈 문자열·공백·깨진 JSON 등 요청 검증 테스트용).
+     */
+    public ApiResponse callApiRaw(String endpoint, String jsonBody) {
+        String url = baseUrl + endpoint;
+        log.info("Calling API: {}", url);
+
+        try {
             log.debug("Request Body: {}", jsonBody);
             
             HttpPost httpPost = new HttpPost(url);

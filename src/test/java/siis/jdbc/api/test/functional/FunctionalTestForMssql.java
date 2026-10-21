@@ -2062,7 +2062,7 @@ public class FunctionalTestForMssql {
     // connection_read_timeout_ms : 커넥션 획득 후 setNetworkTimeout 적용, 반납 시 원복 (MSSQL)
     //
     // 호출하는 API 의 설정 YAML: src/test/resources/registry/jdbc/read_timeout_mssql_*.yaml
-    // (MI 의 registry/config/jdbc 에 배치: deploy-read-timeout-registry.ps1)
+    // (MI 의 registry/config/jdbc 에 배치: deploy-test-registry.ps1)
     // 느린 SQL: WAITFOR DELAY '00:00:04'; SELECT 1 AS R (DB 객체 불필요)
     // ─────────────────────────────────────────────────────────────────────────
 
