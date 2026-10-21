@@ -31,6 +31,7 @@ public class ApiResponseFactory {
      *
      * 규칙:
      *  - DELETE/PROCEDURE      : 대표 후보에서 제외(스킵)하고 다음 오퍼레이션을 확인
+     *  - 레코드 노드가 없어 실행이 스킵된 후보 : 제외하고 다음 후보를 확인(전부 스킵이면 첫 후보 → "0")
      *  - INSERT/UPDATE/UPSERT : 수신 건수(requestRecordCount)
      *  - SELECT                : 응답 건수(responseRecordCount)
      *  - 최상위 오퍼레이션이 단 1개이고 그게 DELETE/PROCEDURE인 경우(다른 대표 후보가 없음):
@@ -47,11 +48,18 @@ public class ApiResponseFactory {
 
         List<OperationConfig> topLevelOps = jcfg.getOperations();
 
-        OperationConfig representative = topLevelOps.stream()
+        List<OperationConfig> candidates = topLevelOps.stream()
                 .filter(op -> op.getAction_type() != ActionType.DELETE
                         && op.getAction_type() != ActionType.PROCEDURE)
+                .collect(Collectors.toList());
+
+        // 레코드 노드가 없어 스킵된 후보는 건너뛰고 실제 실행된 첫 번째 후보를 대표로 삼는다.
+        // (예: 선행 SELECT가 스킵되고 뒤의 UPSERT만 실행된 경우)
+        // 후보가 전부 스킵됐으면 첫 번째 후보를 그대로 대표로 사용한다(→ "0").
+        OperationConfig representative = candidates.stream()
+                .filter(op -> !isSkipped(execResult, op.getOperation_name()))
                 .findFirst()
-                .orElse(null);
+                .orElse(candidates.isEmpty() ? null : candidates.get(0));
 
         if (representative == null) {
             if (topLevelOps.size() == 1) {
@@ -87,6 +95,14 @@ public class ApiResponseFactory {
 
         // INSERT / UPSERT / UPDATE / (데이터가 존재하는 단일 DELETE·PROCEDURE)
         return String.valueOf(rep.getRequestRecordCount());
+    }
+
+    private static boolean isSkipped(JdbcExecutionResult execResult, String operationName) {
+        return execResult.getOperations().stream()
+                .filter(r -> operationName.equals(r.getOperationName()))
+                .findFirst()
+                .map(JdbcExecutionOperationResult::isSkipped)
+                .orElse(false);
     }
 
     /**

@@ -215,6 +215,31 @@ class ApiResponseFactoryRecordCountHeaderTest {
     }
 
     @Test
+    void leadingSkippedSelect_usesNextExecutedOperationCount() {
+        // 운영 로그(SDI_GIWMS_EC_IF_LL3063) 재현:
+        // SELECT(레코드 노드 없음 → 스킵) → UPSERT 3개 → PROCEDURE(스킵)
+        JdbcExecutionOperationResult select = opResult("SELECT_ECIWMS_MBPRCA01", ActionType.SELECT, true, true, 0, 0);
+        JdbcExecutionOperationResult u1 = opResult("UPSERT_ECIWMS_MBPRCA01", ActionType.UPSERT, true, false, 1, 0);
+        JdbcExecutionOperationResult u2 = opResult("UPSERT_ECIWMS_MBPRCA02", ActionType.UPSERT, true, false, 24, 0);
+        JdbcExecutionOperationResult u3 = opResult("UPSERT_ECIWMS_MBPRCA03", ActionType.UPSERT, true, false, 192, 0);
+        JdbcExecutionOperationResult proc = opResult("ECIWMS_P_MB_PRC_UPDATE_PC", ActionType.PROCEDURE, true, true, 0, 0);
+        JdbcConfig jcfg = jcfgFrom(select, u1, u2, u3, proc);
+        JdbcExecutionResult exec = execResult(select, u1, u2, u3, proc);
+
+        assertEquals("1", ApiResponseFactory.resolveRecordCountHeader(jcfg, exec));
+    }
+
+    @Test
+    void allCandidatesSkipped_returnsZero() {
+        JdbcExecutionOperationResult select = opResult("select_tb_user_v2", ActionType.SELECT, true, true, 0, 0);
+        JdbcExecutionOperationResult insert = opResult("insert_tb_user_v2", ActionType.INSERT, true, true, 0, 0);
+        JdbcConfig jcfg = jcfgFrom(select, insert);
+        JdbcExecutionResult exec = execResult(select, insert);
+
+        assertEquals("0", ApiResponseFactory.resolveRecordCountHeader(jcfg, exec));
+    }
+
+    @Test
     void representativeNotFoundInExecutionResult_returnsZero() {
         JdbcExecutionOperationResult configuredInsert =
                 opResult("insert_tb_user_v2", ActionType.INSERT, true, false, 5, 0);
