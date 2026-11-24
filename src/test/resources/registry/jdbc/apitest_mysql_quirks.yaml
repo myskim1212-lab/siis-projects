@@ -1,0 +1,22 @@
+# (MySQL) TC108: MySQL 고유 타입 조회 결과 확인 (TB_MYSQL_TYPES, mysql_schema.sql 참고)
+#   TINYINT(1), JSON, YEAR, TIME, BIGINT UNSIGNED
+api_name: apitest_mysql_quirks
+
+target_system_key: SST0004_MYSQL
+target_system_name: SST0004_MYSQL
+target_jndi_name: jdbc/SST0004
+
+data_record_path: /operations
+operations:
+  - operation_name: sel_types
+    action_type: SELECT
+    data_record: data
+    sql: |
+      SELECT FLAG, J, YR, TM, UBIG FROM TB_MYSQL_TYPES WHERE ID = :ID
+    fields:
+      - { data_field: ID,   param: ID,   type: INT, direction: IN }
+      - { data_field: FLAG, param: FLAG, type: INT }
+      - { data_field: J,    param: J,    type: STRING }
+      - { data_field: YR,   param: YR,   type: INT }
+      - { data_field: TM,   param: TM,   type: STRING }
+      - { data_field: UBIG, param: UBIG, type: STRING }

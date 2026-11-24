@@ -1,0 +1,43 @@
+<datasources-configuration xmlns:svns="http://org.wso2.securevault/configuration">
+    <providers>
+        <provider>org.wso2.micro.integrator.ndatasource.rdbms.RDBMSDataSourceReader</provider>
+    </providers>
+    <datasources>
+        <datasource>
+            <name>SST0004_MYSQL</name>
+            <description>SST0004_MYSQL (local MySQL 8.4 test)</description>
+            <jndiConfig useDataSourceFactory="false">
+                <name>jdbc/SST0004</name>
+            </jndiConfig>
+            <definition type="RDBMS">
+                <configuration>
+                    <driverClassName>com.mysql.cj.jdbc.Driver</driverClassName>
+                    <!-- 권장 옵션: tinyInt1isBit/yearIsDateType(타입), rewriteBatchedStatements(배치 성능), useCursorFetch(fetch_size 적용) -->
+                    <url>jdbc:mysql://127.0.0.1:3306/siis?sslMode=DISABLED&amp;allowPublicKeyRetrieval=true&amp;characterEncoding=UTF-8&amp;tinyInt1isBit=false&amp;yearIsDateType=false&amp;rewriteBatchedStatements=true&amp;useCursorFetch=true</url>
+                    <username>siis</username>
+                    <password>siis1234</password>
+                    <maxActive>20</maxActive>
+                    <maxIdle>10</maxIdle>
+                    <minIdle>2</minIdle>
+                    <initialSize>1</initialSize>
+                    <testOnBorrow>true</testOnBorrow>
+                    <testWhileIdle>true</testWhileIdle>
+                    <testOnReturn>false</testOnReturn>
+                    <validationQuery>SELECT 1</validationQuery>
+                    <validationInterval>30000</validationInterval>
+                    <maxWait>30000</maxWait>
+                    <timeBetweenEvictionRunsMillis>30000</timeBetweenEvictionRunsMillis>
+                    <minEvictableIdleTimeMillis>600000</minEvictableIdleTimeMillis>
+                    <numTestsPerEvictionRun>3</numTestsPerEvictionRun>
+                    <removeAbandoned>true</removeAbandoned>
+                    <removeAbandonedTimeout>60</removeAbandonedTimeout>
+                    <logAbandoned>true</logAbandoned>
+                    <defaultAutoCommit>false</defaultAutoCommit>
+                    <defaultTransactionIsolation>READ_COMMITTED</defaultTransactionIsolation>
+                    <poolPreparedStatements>false</poolPreparedStatements>
+                    <jdbcInterceptors>ConnectionState;StatementFinalizer;ResetAbandonedTimer</jdbcInterceptors>
+                </configuration>
+            </definition>
+        </datasource>
+    </datasources>
+</datasources-configuration>
