@@ -31,7 +31,7 @@ import lombok.extern.slf4j.Slf4j;
  * JDBC API 클라이언트
  * HTTP 요청을 처리하고 응답을 파싱합니다.
  */
-public class JdbcApiClient {
+public class JdbcApiClient implements AutoCloseable {
     
     private static final Logger log = LoggerFactory.getLogger(JdbcApiClient.class);
     
@@ -40,12 +40,19 @@ public class JdbcApiClient {
     private final CloseableHttpClient httpClient;
     
     public JdbcApiClient(String baseUrl) {
+        this(baseUrl, TestConfig.getRequestTimeout());
+    }
+
+    /**
+     * 요청 타임아웃(ms)을 직접 지정한다 (대용량 CLOB 처럼 기본 타임아웃으로 부족한 테스트용).
+     */
+    public JdbcApiClient(String baseUrl, int requestTimeoutMs) {
         this.baseUrl = baseUrl;
         this.objectMapper = new ObjectMapper()
             .registerModule(new JavaTimeModule())
             .configure(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS, false);
 
-        Timeout timeout = Timeout.ofMilliseconds(TestConfig.getRequestTimeout());
+        Timeout timeout = Timeout.ofMilliseconds(requestTimeoutMs);
 
         PoolingHttpClientConnectionManager connectionManager = PoolingHttpClientConnectionManagerBuilder.create()
             .setDefaultConnectionConfig(ConnectionConfig.custom()

@@ -1,0 +1,21 @@
+# recordcount 헤더: commit_scope ROW + stop_on_row_error false 부분 성공 검증용 (데이터 변경 없음)
+#   :Z 가 0 인 행만 ORA-01476 으로 실패하고 나머지 행은 행 단위로 커밋된다
+api_name: apitest_rc_rowcommit
+
+target_system_key: SST0001_ORACLE
+target_system_name: SST0001_ORACLE
+target_jndi_name: jdbc/SST0001
+
+stop_on_operation_error: false
+stop_on_row_error: false
+
+data_record_path: /operations
+operations:
+  - operation_name: upd_row
+    action_type: UPDATE
+    data_record: data
+    commit_scope: ROW
+    sql: |
+      UPDATE TB_USER_V2 SET USER_ID = USER_ID WHERE USER_ID = TO_CHAR(1 / :Z)
+    fields:
+      - { data_field: Z, param: Z, type: INT, direction: IN }
