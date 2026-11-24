@@ -600,20 +600,56 @@ fields:
 | MySQL | `TIMESTAMP WITH TIME ZONE` SQL 타입 자체가 없어 `TIMESTAMP_WITH_TIMEZONE` 값은 UTC로 변환되어 저장됨 |
 | MariaDB | MySQL과 동일한 제약 적용 |
 
-### 6.7 응답 HTTP 헤더
+### 6.7 응답 HTTP 헤더 (CUSTOM-LOG-recordcount)
 
-모든 응답에 `CUSTOM-LOG-recordcount` 헤더가 추가되며, "대표 오퍼레이션"의 처리 건수를 담습니다.
+모든 응답에 `CUSTOM-LOG-recordcount` 헤더가 추가됩니다. 값은 **이번 호출에서 실제로 처리된 전송 건수**입니다.
 
-**대표 오퍼레이션 선정 규칙:**
+- 전송 건수 = 요청으로 **수신한** 레코드 수, 또는 SELECT 가 **응답한** 레코드 수
+- DB 에서 실제 변경된 행 수(`affectedRows`)는 사용하지 않습니다. (예: UPDATE 10건을 받아 실행했으면 조건에 맞는 행이 없어도 10)
+- 값은 항상 숫자입니다. 처리 건수가 없으면 `"0"` 이며 빈 값은 없습니다.
 
-1. 최상위 Operation 중 `DELETE`, `PROCEDURE`가 아닌 첫 번째 Operation을 대표로 선정합니다.
-2. 최상위 Operation이 전부 `DELETE`/`PROCEDURE`뿐이고 그 개수가 2개 이상이면, 대표를 정할 수 없어 헤더 값은 빈 문자열(`""`)입니다.
-3. 최상위 Operation이 단 1개뿐이고 그게 `DELETE`/`PROCEDURE`라면, 그 Operation을 대표로 삼되 전달된 데이터가 없으면(`requestRecordCount <= 0`) 빈 문자열(`""`)입니다.
+**1) 대표 오퍼레이션 선정**
 
-**대표 오퍼레이션의 값 산정:**
+Config 의 최상위 Operation 순서대로 보되, **실행된 Operation 만** 대상으로 합니다. (요청에 레코드 노드가 없어 스킵된 Operation 은 제외, master/detail 이면 master 만 봅니다.)
 
-| 대표 Operation 상태/타입 | 헤더 값 |
+| 우선순위 | 대상 | 대표 |
+|---|---|---|
+| 1 | `SELECT` | 첫 번째 SELECT |
+| 2 | `INSERT` / `UPDATE` / `UPSERT` | 그중 첫 번째 |
+| 3 | `DELETE` / `PROCEDURE` | 그중 첫 번째 |
+| - | 실행된 Operation 없음 | 헤더 값 `"0"` |
+
+- SELECT 가 1순위인 이유: "UPDATE 후 SELECT" 처럼 조회 결과가 호출자에게 돌려주는 최종 결과물이기 때문입니다.
+- DELETE/PROCEDURE 가 3순위인 이유: "기존 키 DELETE 후 INSERT" 구조에서 처리 건수는 INSERT 건수이기 때문입니다. DELETE/PROCEDURE 만 실행된 호출이면 그 건수가 됩니다.
+
+**2) 대표 오퍼레이션의 건수**
+
+| 대표 Operation 상태 | 헤더 값 |
 |---|---|
+| 성공 + 커밋, `SELECT` | 응답 건수 (`responseRecordCount`) |
+| 성공 + 커밋, 그 외 | 수신 건수 (`requestRecordCount`, 데이터 없이 실행했으면 0) |
+| 성공했지만 같은 트랜잭션의 다른 Operation 실패로 롤백 | `"0"` |
+| 실패 — `commit_scope: ROW` 부분 성공 (`stop_on_row_error: false`) | 커밋된 성공 건수 (`successCount`) |
+| 실패 — 트랜잭션 단위 실패 | `"0"` |
+
+**예시**
+
+| 호출 | 헤더 값 |
+|---|---|
+| 10건 전송 → UPDATE | `10` |
+| 데이터 없이 UPDATE | `0` |
+| 데이터 없이 UPDATE → SELECT 10건 | `10` |
+| 10건 UPDATE → SELECT 20건 | `20` |
+| UPDATE → SELECT(5건) → UPDATE | `5` |
+| SELECT 2개 (5건, 8건) | `5` (첫 번째 SELECT) |
+| 10건 DELETE 성공 | `10` |
+| 데이터 없이 DELETE 또는 PROCEDURE | `0` |
+| DELETE 1건 → INSERT 10건 | `10` |
+| ROW 커밋 10건 중 7건 성공 | `7` |
+| UPDATE 10건 성공 후 SELECT 실패 → 롤백 | `0` |
+| 요청에 해당 Operation 노드가 하나도 없음 | `0` |
+
+---|---|
 | 대표가 실패/스킵됐거나 실행 결과를 찾을 수 없음 | `"0"` |
 | `SELECT` | 응답 건수 (`responseRecordCount`) |
 | `INSERT` / `UPDATE` / `UPSERT` | 요청 건수 (`requestRecordCount`) |

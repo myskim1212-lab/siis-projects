@@ -1,9 +1,12 @@
 package sec.siis.jdbc.mediator.response;
 
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import sec.siis.jdbc.config.ActionType;
@@ -26,83 +29,77 @@ public class ApiResponseFactory {
     public static final String RECORD_COUNT_HEADER_NAME = "CUSTOM-LOG-recordcount";
 
     /**
-     * 대표 오퍼레이션(최상위 오퍼레이션 중 DELETE/PROCEDURE를 스킵하고 남은 첫 번째 오퍼레이션,
-     * master/detail이면 master)의 처리 건수를 HTTP 응답 헤더용 문자열로 산정한다.
+     * CUSTOM-LOG-recordcount 헤더 값: 이번 호출에서 실제로 처리된 전송 건수(수신 또는 응답 건수).
+     * DB 변경 행 수(affectedRows)는 쓰지 않으며, 값은 항상 숫자 문자열이다.
      *
-     * 규칙:
-     *  - DELETE/PROCEDURE      : 대표 후보에서 제외(스킵)하고 다음 오퍼레이션을 확인
-     *  - 레코드 노드가 없어 실행이 스킵된 후보 : 제외하고 다음 후보를 확인(전부 스킵이면 첫 후보 → "0")
-     *  - INSERT/UPDATE/UPSERT : 수신 건수(requestRecordCount)
-     *  - SELECT                : 응답 건수(responseRecordCount)
-     *  - 최상위 오퍼레이션이 단 1개이고 그게 DELETE/PROCEDURE인 경우(다른 대표 후보가 없음):
-     *      전달된 데이터가 있으면(requestRecordCount > 0) 그 수신 건수를 반영,
-     *      데이터가 없으면 빈 문자열("")
-     *  - 최상위 오퍼레이션이 여러 개인데 전부 DELETE/PROCEDURE뿐이라 대표를 찾을 수 없는 경우: 빈 문자열("")
-     *  - 대표 오퍼레이션 실패/스킵 또는 실행 결과를 찾을 수 없는 경우: "0"
+     * 1) 대표 오퍼레이션 선정 — config 의 최상위 오퍼레이션 순서대로, 실행된 것(실행 결과가 있고 스킵되지 않음)만 대상
+     *    (master/detail 이면 master 만 본다)
+     *    1순위 SELECT                     : 첫 번째 SELECT
+     *    2순위 INSERT / UPDATE / UPSERT   : 그중 첫 번째
+     *    3순위 DELETE / PROCEDURE         : 그중 첫 번째
+     *    실행된 오퍼레이션이 없으면 "0"
+     * 2) 대표 오퍼레이션의 건수
+     *    성공 + 커밋     : SELECT 는 응답 건수, 그 외는 수신 건수(데이터 없으면 0)
+     *    성공 + 롤백     : 0 (같은 트랜잭션의 다른 오퍼레이션 실패로 반영되지 않음)
+     *    실패            : 성공 건수 (ROW 커밋 부분 성공이면 커밋된 건수, 트랜잭션 실패면 0)
      */
     public static String resolveRecordCountHeader(JdbcConfig jcfg, JdbcExecutionResult execResult) {
-        if (jcfg == null || jcfg.getOperations() == null || jcfg.getOperations().isEmpty()
-                || execResult == null || execResult.getOperations().isEmpty()) {
+        if (jcfg == null || jcfg.getOperations() == null || execResult == null) {
             return "0";
         }
 
-        List<OperationConfig> topLevelOps = jcfg.getOperations();
-
-        List<OperationConfig> candidates = topLevelOps.stream()
-                .filter(op -> op.getAction_type() != ActionType.DELETE
-                        && op.getAction_type() != ActionType.PROCEDURE)
-                .collect(Collectors.toList());
-
-        // 레코드 노드가 없어 스킵된 후보는 건너뛰고 실제 실행된 첫 번째 후보를 대표로 삼는다.
-        // (예: 선행 SELECT가 스킵되고 뒤의 UPSERT만 실행된 경우)
-        // 후보가 전부 스킵됐으면 첫 번째 후보를 그대로 대표로 사용한다(→ "0").
-        OperationConfig representative = candidates.stream()
-                .filter(op -> !isSkipped(execResult, op.getOperation_name()))
-                .findFirst()
-                .orElse(candidates.isEmpty() ? null : candidates.get(0));
-
-        if (representative == null) {
-            if (topLevelOps.size() == 1) {
-                // 최상위 오퍼레이션이 단 1개뿐이고 그게 DELETE/PROCEDURE인 경우:
-                // 데이터가 전달됐는지에 따라 그 오퍼레이션 자체를 대표로 삼는다.
-                representative = topLevelOps.get(0);
-            } else {
-                // 여러 최상위 오퍼레이션이 전부 DELETE/PROCEDURE뿐인 경우
-                return "";
+        List<JdbcExecutionOperationResult> executed = new ArrayList<>();
+        for (OperationConfig op : jcfg.getOperations()) {
+            JdbcExecutionOperationResult r = findResult(execResult, op.getOperation_name());
+            if (r != null && !r.isSkipped()) {
+                executed.add(r);
             }
         }
 
-        String representativeName = representative.getOperation_name();
-
-        JdbcExecutionOperationResult rep = execResult.getOperations().stream()
-                .filter(r -> representativeName.equals(r.getOperationName()))
-                .findFirst()
-                .orElse(null);
-
-        if (rep == null || rep.isSkipped() || !rep.isSuccess()) {
+        JdbcExecutionOperationResult rep = firstOfType(executed, EnumSet.of(ActionType.SELECT));
+        if (rep == null) {
+            rep = firstOfType(executed, EnumSet.of(ActionType.INSERT, ActionType.UPDATE, ActionType.UPSERT));
+        }
+        if (rep == null) {
+            rep = firstOfType(executed, EnumSet.of(ActionType.DELETE, ActionType.PROCEDURE));
+        }
+        if (rep == null) {
             return "0";
         }
-
-        if (rep.getActionType() == ActionType.SELECT) {
-            return String.valueOf(rep.getResponseRecordCount());
-        }
-
-        if ((rep.getActionType() == ActionType.DELETE || rep.getActionType() == ActionType.PROCEDURE)
-                && rep.getRequestRecordCount() <= 0) {
-            // 단일 DELETE/PROCEDURE 오퍼레이션인데 전달된 데이터가 없는 경우
-            return "";
-        }
-
-        // INSERT / UPSERT / UPDATE / (데이터가 존재하는 단일 DELETE·PROCEDURE)
-        return String.valueOf(rep.getRequestRecordCount());
+        return String.valueOf(processedCount(rep));
     }
 
-    private static boolean isSkipped(JdbcExecutionResult execResult, String operationName) {
-        return execResult.getOperations().stream()
-                .filter(r -> operationName.equals(r.getOperationName()))
-                .findFirst()
-                .map(JdbcExecutionOperationResult::isSkipped)
-                .orElse(false);
+    private static int processedCount(JdbcExecutionOperationResult r) {
+        if (!r.isSuccess()) {
+            // ROW 커밋 부분 성공: 커밋된 행 수. 트랜잭션 단위 실패는 성공 건수가 0 이다.
+            return Math.max(r.getSuccessCount(), 0);
+        }
+        if (!r.isCommitted()) {
+            return 0;
+        }
+        return r.getActionType() == ActionType.SELECT ? r.getResponseRecordCount() : r.getRequestRecordCount();
+    }
+
+    private static JdbcExecutionOperationResult findResult(JdbcExecutionResult execResult, String operationName) {
+        if (operationName == null) {
+            return null;
+        }
+        for (JdbcExecutionOperationResult r : execResult.getOperations()) {
+            if (operationName.equals(r.getOperationName())) {
+                return r;
+            }
+        }
+        return null;
+    }
+
+    private static JdbcExecutionOperationResult firstOfType(List<JdbcExecutionOperationResult> executed,
+            Set<ActionType> types) {
+        for (JdbcExecutionOperationResult r : executed) {
+            if (types.contains(r.getActionType())) {
+                return r;
+            }
+        }
+        return null;
     }
 
     /**
