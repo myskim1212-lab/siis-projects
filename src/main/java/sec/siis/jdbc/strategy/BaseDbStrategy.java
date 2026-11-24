@@ -14,6 +14,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLXML;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.LocalDateTime;
@@ -313,7 +314,8 @@ public abstract class BaseDbStrategy implements DbStrategy {
         for (FieldConfig fc : outFields) {
             Integer idx = paramIndex.get(fc.getParam());
             if (idx == null) continue;
-            Object value = cstmt.getObject(idx);
+            // CLOB/BLOB OUT 파라메터는 getObject 가 드라이버 LOB 객체를 돌려주므로 값으로 풀어서 넘긴다.
+            Object value = toJsonSafeValue(cstmt.getObject(idx));
             result.put(fc.getData_field(), value);
         }
         return result;
@@ -600,7 +602,9 @@ public abstract class BaseDbStrategy implements DbStrategy {
                 yield date.toLocalDate().format(jcfg.getPrimaryDateFormatter());  // JDBCConfig 로딩 시점에 Formatter 설정
             }
 
-            default -> rs.getObject(index);
+            // 구성파일 타입이 실제 컬럼 타입과 다를 때(예: CLOB 컬럼을 STRING 으로 정의) getObject 가
+            // 드라이버 LOB 객체를 돌려주면 응답 JSON 직렬화가 통째로 실패하므로 값으로 풀어서 넘긴다.
+            default -> toJsonSafeValue(rs.getObject(index));
         };
     }
 
@@ -640,6 +644,36 @@ public abstract class BaseDbStrategy implements DbStrategy {
         } finally {
             try { clob.free(); } catch (SQLException ignore) {}
         }
+    }
+
+    /**
+     * getObject 결과 중 JSON 으로 직렬화할 수 없는 JDBC LOB 객체를 값으로 변환한다.
+     * Clob/NClob → 문자열, Blob → Base64, SQLXML → 문자열. 그 외 값은 그대로 반환한다.
+     * LOB 은 읽은 뒤 free() 로 해제한다 (extractClob/extractBlob 과 동일).
+     */
+    static Object toJsonSafeValue(Object value) throws SQLException {
+        if (value instanceof Clob clob) {          // NClob 은 Clob 의 하위 타입
+            try {
+                return clobToString(clob);
+            } finally {
+                try { clob.free(); } catch (SQLException | UnsupportedOperationException ignore) {}
+            }
+        }
+        if (value instanceof Blob blob) {
+            try {
+                return blobToBase64(blob);
+            } finally {
+                try { blob.free(); } catch (SQLException | UnsupportedOperationException ignore) {}
+            }
+        }
+        if (value instanceof SQLXML xml) {
+            try {
+                return xml.getString();
+            } finally {
+                try { xml.free(); } catch (SQLException | UnsupportedOperationException ignore) {}
+            }
+        }
+        return value;
     }
 
     private String extractBlob(ResultSet rs, int index) throws SQLException {
