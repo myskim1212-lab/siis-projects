@@ -1283,38 +1283,137 @@ Transaction 2 {
 </tr>
 </tbody>
 </table>
-<h3 id="67-응답-http-헤더">6.7 응답 HTTP 헤더</h3>
-<p>모든 응답에 <code>CUSTOM-LOG-recordcount</code> 헤더가 추가되며, &quot;대표 오퍼레이션&quot;의 처리 건수를 담습니다.</p>
-<p><strong>대표 오퍼레이션 선정 규칙:</strong></p>
-<ol>
-<li>최상위 Operation 중 <code>DELETE</code>, <code>PROCEDURE</code>가 아닌 첫 번째 Operation을 대표로 선정합니다.</li>
-<li>최상위 Operation이 전부 <code>DELETE</code>/<code>PROCEDURE</code>뿐이고 그 개수가 2개 이상이면, 대표를 정할 수 없어 헤더 값은 빈 문자열(<code>&quot;&quot;</code>)입니다.</li>
-<li>최상위 Operation이 단 1개뿐이고 그게 <code>DELETE</code>/<code>PROCEDURE</code>라면, 그 Operation을 대표로 삼되 전달된 데이터가 없으면(<code>requestRecordCount &lt;= 0</code>) 빈 문자열(<code>&quot;&quot;</code>)입니다.</li>
-</ol>
-<p><strong>대표 오퍼레이션의 값 산정:</strong></p>
+<h3 id="67-응답-http-헤더-custom-log-recordcount">6.7 응답 HTTP 헤더 (CUSTOM-LOG-recordcount)</h3>
+<p>모든 응답에 <code>CUSTOM-LOG-recordcount</code> 헤더가 추가됩니다. 값은 <strong>이번 호출에서 실제로 처리된 전송 건수</strong>입니다.</p>
+<ul>
+<li>전송 건수 = 요청으로 <strong>수신한</strong> 레코드 수, 또는 SELECT 가 <strong>응답한</strong> 레코드 수</li>
+<li>DB 에서 실제 변경된 행 수(<code>affectedRows</code>)는 사용하지 않습니다. (예: UPDATE 10건을 받아 실행했으면 조건에 맞는 행이 없어도 10)</li>
+<li>값은 항상 숫자입니다. 처리 건수가 없으면 <code>&quot;0&quot;</code> 이며 빈 값은 없습니다.</li>
+</ul>
+<p><strong>1) 대표 오퍼레이션 선정</strong></p>
+<p>Config 의 최상위 Operation 순서대로 보되, <strong>실행된 Operation 만</strong> 대상으로 합니다. (요청에 레코드 노드가 없어 스킵된 Operation 은 제외, master/detail 이면 master 만 봅니다.)</p>
 <table>
 <thead>
 <tr>
-<th>대표 Operation 상태/타입</th>
+<th>우선순위</th>
+<th>대상</th>
+<th>대표</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td><code>SELECT</code></td>
+<td>첫 번째 SELECT</td>
+</tr>
+<tr>
+<td>2</td>
+<td><code>INSERT</code> / <code>UPDATE</code> / <code>UPSERT</code></td>
+<td>그중 첫 번째</td>
+</tr>
+<tr>
+<td>3</td>
+<td><code>DELETE</code> / <code>PROCEDURE</code></td>
+<td>그중 첫 번째</td>
+</tr>
+<tr>
+<td>-</td>
+<td>실행된 Operation 없음</td>
+<td>헤더 값 <code>&quot;0&quot;</code></td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>SELECT 가 1순위인 이유: &quot;UPDATE 후 SELECT&quot; 처럼 조회 결과가 호출자에게 돌려주는 최종 결과물이기 때문입니다.</li>
+<li>DELETE/PROCEDURE 가 3순위인 이유: &quot;기존 키 DELETE 후 INSERT&quot; 구조에서 처리 건수는 INSERT 건수이기 때문입니다. DELETE/PROCEDURE 만 실행된 호출이면 그 건수가 됩니다.</li>
+</ul>
+<p><strong>2) 대표 오퍼레이션의 건수</strong></p>
+<table>
+<thead>
+<tr>
+<th>대표 Operation 상태</th>
 <th>헤더 값</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>대표가 실패/스킵됐거나 실행 결과를 찾을 수 없음</td>
-<td><code>&quot;0&quot;</code></td>
-</tr>
-<tr>
-<td><code>SELECT</code></td>
+<td>성공 + 커밋, <code>SELECT</code></td>
 <td>응답 건수 (<code>responseRecordCount</code>)</td>
 </tr>
 <tr>
-<td><code>INSERT</code> / <code>UPDATE</code> / <code>UPSERT</code></td>
-<td>요청 건수 (<code>requestRecordCount</code>)</td>
+<td>성공 + 커밋, 그 외</td>
+<td>수신 건수 (<code>requestRecordCount</code>, 데이터 없이 실행했으면 0)</td>
 </tr>
 <tr>
-<td>데이터가 있는 단일 <code>DELETE</code>/<code>PROCEDURE</code></td>
-<td>요청 건수 (<code>requestRecordCount</code>)</td>
+<td>성공했지만 같은 트랜잭션의 다른 Operation 실패로 롤백</td>
+<td><code>&quot;0&quot;</code></td>
+</tr>
+<tr>
+<td>실패 — <code>commit_scope: ROW</code> 부분 성공 (<code>stop_on_row_error: false</code>)</td>
+<td>커밋된 성공 건수 (<code>successCount</code>)</td>
+</tr>
+<tr>
+<td>실패 — 트랜잭션 단위 실패</td>
+<td><code>&quot;0&quot;</code></td>
+</tr>
+</tbody>
+</table>
+<p><strong>예시</strong></p>
+<table>
+<thead>
+<tr>
+<th>호출</th>
+<th>헤더 값</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>10건 전송 → UPDATE</td>
+<td><code>10</code></td>
+</tr>
+<tr>
+<td>데이터 없이 UPDATE</td>
+<td><code>0</code></td>
+</tr>
+<tr>
+<td>데이터 없이 UPDATE → SELECT 10건</td>
+<td><code>10</code></td>
+</tr>
+<tr>
+<td>10건 UPDATE → SELECT 20건</td>
+<td><code>20</code></td>
+</tr>
+<tr>
+<td>UPDATE → SELECT(5건) → UPDATE</td>
+<td><code>5</code></td>
+</tr>
+<tr>
+<td>SELECT 2개 (5건, 8건)</td>
+<td><code>5</code> (첫 번째 SELECT)</td>
+</tr>
+<tr>
+<td>10건 DELETE 성공</td>
+<td><code>10</code></td>
+</tr>
+<tr>
+<td>데이터 없이 DELETE 또는 PROCEDURE</td>
+<td><code>0</code></td>
+</tr>
+<tr>
+<td>DELETE 1건 → INSERT 10건</td>
+<td><code>10</code></td>
+</tr>
+<tr>
+<td>ROW 커밋 10건 중 7건 성공</td>
+<td><code>7</code></td>
+</tr>
+<tr>
+<td>UPDATE 10건 성공 후 SELECT 실패 → 롤백</td>
+<td><code>0</code></td>
+</tr>
+<tr>
+<td>요청에 해당 Operation 노드가 하나도 없음</td>
+<td><code>0</code></td>
 </tr>
 </tbody>
 </table>

@@ -3,7 +3,9 @@ package sec.siis.jdbc.execution;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -52,11 +54,55 @@ public class JdbcExecutor {
 	private String msgID;
 	private JdbcConfig jcfg;
 
+	/**
+	 * acquireConnection()이 connection_read_timeout_ms로 바꾸기 전의 네트워크 타임아웃(커넥션별).
+	 * releaseConnection()이 풀에 반납하기 전에 이 값으로 되돌린다.
+	 */
+	private final Map<Connection, Integer> originalNetworkTimeouts = Collections.synchronizedMap(new IdentityHashMap<>());
+
 	public JdbcExecutor(DataSource dataSource, String jndiName, String msgID) throws Exception {
 		this.dataSource = dataSource;
 		this.jndiName   = jndiName;
 		this.strategy   = StrategyFactory.create(dataSource, jndiName, msgID);
 		this.msgID      = msgID;
+	}
+
+	/**
+	 * 커넥션을 풀에 반납한다: autoCommit 복구 → 네트워크 타임아웃 복구 → close.
+	 * acquireConnection()이 바꾼 소켓 읽기 타임아웃은 반납 후에도 물리 커넥션에 남아 다음 사용자와 풀의 검증이 물려받으므로,
+	 * 반납 직전에 획득 시점에 기억해 둔 원래 값으로 되돌린다. setAutoCommit()이 실패해도 타임아웃 복구는 반드시 시도한다.
+	 */
+	private void releaseConnection(Connection conn) {
+		if (conn == null) {
+			return;
+		}
+		try {
+			if (!conn.isClosed()) {
+				try {
+					conn.setAutoCommit(true); // 커넥션 반납 전 상태 복구
+				} finally {
+					restoreNetworkTimeout(conn);
+				}
+				conn.close();
+			} else {
+				originalNetworkTimeouts.remove(conn);
+			}
+		} catch (SQLException e) {
+			LogMessageManager.errorExecuteJdbcFailed(log, msgID, e);
+		}
+	}
+
+	/** acquireConnection()이 바꾼 네트워크 타임아웃을 원래 값으로 되돌린다(바꾸지 않았으면 아무것도 하지 않음). */
+	private void restoreNetworkTimeout(Connection conn) {
+		Integer original = originalNetworkTimeouts.remove(conn);
+		if (original == null) {
+			return;
+		}
+		try {
+			conn.setNetworkTimeout(NETWORK_TIMEOUT_EXECUTOR, original);
+		} catch (SQLException | RuntimeException e) {
+			LogMessageManager.warnNetworkTimeoutRestoreFailed(log, msgID, jndiName, original, e.getMessage());
+		}
 	}
 
 	/**
@@ -66,6 +112,7 @@ public class JdbcExecutor {
 	 * 무제한 대기할 수 있고, 그 상태에서는 재시도 루프에 진입할 기회조차 없다.
 	 * 성공하면 jcfg.connection_read_timeout_ms를 커넥션에 적용해, 이후 실행할 SQL의
 	 * 응답 대기 시간을 제한한다(획득 자체의 지연은 이 설정으로 막지 못함).
+	 * 값은 releaseConnection()이 반납 전에 원래대로 되돌린다.
 	 */
 	private Connection acquireConnection() throws SQLException {
 		int maxRetries = (jcfg != null && jcfg.getConnection_retry_count() != null)
@@ -90,8 +137,20 @@ public class JdbcExecutor {
 				if (readTimeoutMs > 0) {
 					// setNetworkTimeout() 실패(드라이버 미지원 등)는 커넥션 자체는 정상이므로
 					// 재시도 대상으로 삼지 않고, 타임아웃 없이 그대로 반환한다.
+					// Tomcat 풀은 커넥션을 반납해도 이 값을 되돌리지 않는다(Oracle ojdbc8 시험으로 확인). 그냥 두면 같은 데이터소스를
+					// 쓰는 다음 요청과 풀의 검증이 이 값을 물려받으므로, 원래 값(데이터소스의 oracle.jdbc.ReadTimeout 등)을
+					// 기억해 두었다가 releaseConnection()에서 되돌린다.
+					int original = -1;
+					try {
+						original = conn.getNetworkTimeout();
+					} catch (SQLException | RuntimeException ignore) {
+						// 현재 값을 알 수 없으면 되돌리지 못한다. set 은 그대로 진행한다.
+					}
 					try {
 						conn.setNetworkTimeout(NETWORK_TIMEOUT_EXECUTOR, (int) readTimeoutMs);
+						if (original >= 0) {
+							originalNetworkTimeouts.put(conn, original);
+						}
 					} catch (SQLException nte) {
 						LogMessageManager.warnNetworkTimeoutUnsupported(log, msgID, jndiName, readTimeoutMs, nte.getMessage());
 					}
@@ -308,16 +367,7 @@ public class JdbcExecutor {
 			}
 			throw new SystemException(e);
 		} finally {
-			if (conn != null) {
-				try {
-					if (!conn.isClosed()) {
-		                conn.setAutoCommit(true); // 커넥션 반납 전 상태 복구
-		                conn.close();
-		            }
-				} catch (SQLException e) {
-					LogMessageManager.errorExecuteJdbcFailed(log, msgID, e);
-				}
-			}
+			releaseConnection(conn);
 
 			// 4. TxUnit 최종 결과 및 전체 소요시간 로깅
 			if (!rollback) {
@@ -660,16 +710,7 @@ public class JdbcExecutor {
 				}
 
 			} finally {
-				if (conn != null) {
-					try {
-						if (!conn.isClosed()) {
-			                conn.setAutoCommit(true); // 커넥션 반납 전 상태 복구
-			                conn.close();
-			            }
-					} catch (SQLException e) {
-						LogMessageManager.errorExecuteJdbcFailed(log, msgID, e);
-					}
-				}
+				releaseConnection(conn);
 			}
 
 		}
@@ -760,16 +801,7 @@ public class JdbcExecutor {
 					break;
 				}
 			} finally {
-				if (conn != null) {
-					try {
-						if (!conn.isClosed()) {
-			                conn.setAutoCommit(true); // 커넥션 반납 전 상태 복구
-			                conn.close();
-			            }
-					} catch (SQLException e) {
-						LogMessageManager.errorExecuteJdbcFailed(log, msgID, e);
-					}
-				}
+				releaseConnection(conn);
 			}
 
 		}
@@ -834,16 +866,7 @@ public class JdbcExecutor {
 			LogMessageManager.errorOperationExecutionFailed(log, msgID, eop.getApi_name(), txUnitId,
 					eop.getOperation_name(), e);
 		} finally {
-			if (conn != null) {
-				try {
-					if (!conn.isClosed()) {
-						conn.setAutoCommit(true);
-						conn.close();
-					}
-				} catch (SQLException e) {
-					LogMessageManager.errorExecuteJdbcFailed(log, msgID, e);
-				}
-			}
+			releaseConnection(conn);
 			r.end();
 		}
 

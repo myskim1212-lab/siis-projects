@@ -582,6 +582,16 @@ public class LogMessageManager {
     }
 
     /**
+     * WARN: Restoring the original network timeout before returning the connection to the pool failed.
+     * The connection then goes back with the connector's value, which later borrowers inherit.
+     */
+    public static void warnNetworkTimeoutRestoreFailed(Logger log, String msgID, String jndiName,
+            int originalMs, String errorMessage) {
+        log.warn("{} setNetworkTimeout({}ms) restore before returning to pool failed: {}",
+                formatPrefix(msgID, jndiName), originalMs, errorMessage);
+    }
+
+    /**
      * DEBUG: Logged before JNDI DataSource lookup.
      */
     public static void debugJndiLookup(Logger log, String jndiName) {
