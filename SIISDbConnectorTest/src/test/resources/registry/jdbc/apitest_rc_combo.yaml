@@ -1,0 +1,81 @@
+# recordcount 헤더 조합 검증용 (데이터 변경 없음: DML 은 모두 대상 행이 없도록 작성)
+#   요청 바디에 넣는 노드로 실행할 오퍼레이션 조합을 바꾼다 (노드가 없으면 스킵)
+#   failsel: :Z 에 0 을 주면 ORA-01476(0 으로 나눔) 으로 실패 → 같은 트랜잭션 롤백
+api_name: apitest_rc_combo
+
+target_system_key: SST0001_ORACLE
+target_system_name: SST0001_ORACLE
+target_jndi_name: jdbc/SST0001
+
+data_record_path: /operations
+operations:
+  - operation_name: del
+    action_type: DELETE
+    data_record: data
+    sql: |
+      DELETE FROM TB_USER_V2 WHERE USER_ID = :ID AND 1 = 0
+    fields:
+      - { data_field: ID, param: ID, type: STRING, direction: IN }
+  - operation_name: ins
+    action_type: INSERT
+    data_record: data
+    sql: |
+      INSERT INTO TB_USER_V2 (USER_ID) SELECT :ID FROM DUAL WHERE 1 = 0
+    fields:
+      - { data_field: ID, param: ID, type: STRING, direction: IN }
+  - operation_name: upd
+    action_type: UPDATE
+    data_record: data
+    sql: |
+      UPDATE TB_USER_V2 SET USER_ID = USER_ID WHERE USER_ID = :ID AND 1 = 0
+    fields:
+      - { data_field: ID, param: ID, type: STRING, direction: IN }
+  - operation_name: sel
+    action_type: SELECT
+    data_record: data
+    sql: |
+      SELECT LEVEL AS N FROM DUAL CONNECT BY LEVEL <= :CNT
+    fields:
+      - { data_field: CNT, param: CNT, type: INT, direction: IN }
+      - { data_field: N,   param: N,   type: INT }
+  - operation_name: ups
+    action_type: UPSERT
+    data_record: data
+    sql: |
+      MERGE INTO TB_USER_V2 T
+      USING (SELECT :ID AS USER_ID FROM DUAL WHERE 1 = 0) S
+      ON (T.USER_ID = S.USER_ID)
+      WHEN MATCHED THEN UPDATE SET T.USER_NAME = T.USER_NAME
+    fields:
+      - { data_field: ID, param: ID, type: STRING, direction: IN }
+  - operation_name: sel2
+    action_type: SELECT
+    data_record: data
+    sql: |
+      SELECT LEVEL AS N FROM DUAL CONNECT BY LEVEL <= :CNT
+    fields:
+      - { data_field: CNT, param: CNT, type: INT, direction: IN }
+      - { data_field: N,   param: N,   type: INT }
+  - operation_name: proc
+    action_type: PROCEDURE
+    data_record: data
+    sql: DBMS_OUTPUT.PUT_LINE(:MSG)
+    fields:
+      - { data_field: MSG, param: MSG, type: STRING, direction: IN }
+  - operation_name: proc0
+    action_type: PROCEDURE
+    data_record: data
+    sql: DBMS_OUTPUT.ENABLE
+  - operation_name: del0
+    action_type: DELETE
+    data_record: data
+    sql: |
+      DELETE FROM TB_USER_V2 WHERE 1 = 0
+  - operation_name: failsel
+    action_type: SELECT
+    data_record: data
+    sql: |
+      SELECT 1 / :Z AS R FROM DUAL
+    fields:
+      - { data_field: Z, param: Z, type: INT, direction: IN }
+      - { data_field: R, param: R, type: INT }

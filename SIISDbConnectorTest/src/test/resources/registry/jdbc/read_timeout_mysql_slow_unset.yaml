@@ -1,0 +1,22 @@
+# (MySQL) TC099: 타임아웃 미설정 + 4초 SELECT → 앞선 API 의 1초 값을 물려받지 않아야 함
+api_name: read_timeout_mysql_slow_unset
+
+target_system_key: SST0004_MYSQL
+target_system_name: SST0004_MYSQL
+target_jndi_name: jdbc/SST0004
+
+stop_on_operation_error: true
+stop_on_row_error: true
+
+data_record_path: /operations
+
+operations:
+  - operation_name: sel_slow
+    action_type: SELECT
+    data_record: data
+    commit_action: COMMIT
+    commit_scope: ALL
+    sql: |
+      SELECT SLEEP(4) AS S, 1 AS R
+    fields:
+      - { data_field: R, param: R, type: INT }

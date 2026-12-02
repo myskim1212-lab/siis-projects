@@ -1,0 +1,15 @@
+# recordcount 헤더 점검용: 단독 DELETE (조건 고정, 삭제 대상 없음)
+api_name: apitest_rc_del_only
+
+target_system_key: SST0001_ORACLE
+target_system_name: SST0001_ORACLE
+target_jndi_name: jdbc/SST0001
+
+data_record_path: /operations
+operations:
+  - operation_name: del
+    action_type: DELETE
+    data_record: data
+    sql: |
+      DELETE FROM TB_USER_V2 WHERE 1 = 0
+    fields: []

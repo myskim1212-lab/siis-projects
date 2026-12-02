@@ -31,7 +31,7 @@ import lombok.extern.slf4j.Slf4j;
  * JDBC API 클라이언트
  * HTTP 요청을 처리하고 응답을 파싱합니다.
  */
-public class JdbcApiClient {
+public class JdbcApiClient implements AutoCloseable {
     
     private static final Logger log = LoggerFactory.getLogger(JdbcApiClient.class);
     
@@ -40,12 +40,19 @@ public class JdbcApiClient {
     private final CloseableHttpClient httpClient;
     
     public JdbcApiClient(String baseUrl) {
+        this(baseUrl, TestConfig.getRequestTimeout());
+    }
+
+    /**
+     * 요청 타임아웃(ms)을 직접 지정한다 (대용량 CLOB 처럼 기본 타임아웃으로 부족한 테스트용).
+     */
+    public JdbcApiClient(String baseUrl, int requestTimeoutMs) {
         this.baseUrl = baseUrl;
         this.objectMapper = new ObjectMapper()
             .registerModule(new JavaTimeModule())
             .configure(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS, false);
 
-        Timeout timeout = Timeout.ofMilliseconds(TestConfig.getRequestTimeout());
+        Timeout timeout = Timeout.ofMilliseconds(requestTimeoutMs);
 
         PoolingHttpClientConnectionManager connectionManager = PoolingHttpClientConnectionManagerBuilder.create()
             .setDefaultConnectionConfig(ConnectionConfig.custom()
@@ -66,17 +73,28 @@ public class JdbcApiClient {
     }
     
     public ApiResponse callApi(String endpoint, Map<String, Object> requestBody , String requestBodyStr) {
-        String url = baseUrl + endpoint;
-        log.info("Calling API: {}", url);
-        
+        String jsonBody;
         try {
-        	String jsonBody="";
         	if(requestBodyStr==null || requestBodyStr.isEmpty() ) {
         		jsonBody = objectMapper.writeValueAsString(requestBody);
         	}else {
         		jsonBody=requestBodyStr;
         	}
-            
+        } catch (IOException e) {
+            log.error("Request body serialization failed", e);
+            return new ApiResponse(false, -1, null, null, e.getMessage());
+        }
+        return callApiRaw(endpoint, jsonBody);
+    }
+
+    /**
+     * 본문을 가공 없이 그대로 보낸다 (빈 문자열·공백·깨진 JSON 등 요청 검증 테스트용).
+     */
+    public ApiResponse callApiRaw(String endpoint, String jsonBody) {
+        String url = baseUrl + endpoint;
+        log.info("Calling API: {}", url);
+
+        try {
             log.debug("Request Body: {}", jsonBody);
             
             HttpPost httpPost = new HttpPost(url);

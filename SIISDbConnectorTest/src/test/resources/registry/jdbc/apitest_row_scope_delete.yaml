@@ -1,0 +1,18 @@
+# 설정 허용: DELETE 의 commit_scope=ROW 는 허용된다 (ROW 허용: INSERT/UPSERT/UPDATE/DELETE)
+api_name: apitest_row_scope_delete
+
+target_system_key: SST0001_ORACLE
+target_system_name: SST0001_ORACLE
+target_jndi_name: jdbc/SST0001
+
+data_record_path: /operations
+operations:
+  - operation_name: del
+    action_type: DELETE
+    data_record: data
+    commit_action: COMMIT
+    commit_scope: ROW
+    sql: |
+      DELETE FROM TB_USER_V2 WHERE USER_ID = :USER_ID
+    fields:
+      - { data_field: USER_ID, param: USER_ID, type: STRING }

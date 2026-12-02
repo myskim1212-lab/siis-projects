@@ -1,0 +1,31 @@
+# recordcount 헤더 점검용: UPDATE → SELECT → UPDATE (데이터 변경 없음)
+api_name: apitest_rc_usu
+
+target_system_key: SST0001_ORACLE
+target_system_name: SST0001_ORACLE
+target_jndi_name: jdbc/SST0001
+
+data_record_path: /operations
+operations:
+  - operation_name: upd1
+    action_type: UPDATE
+    data_record: data
+    sql: |
+      UPDATE TB_USER_V2 SET USER_ID = USER_ID WHERE USER_ID = :ID
+    fields:
+      - { data_field: ID, param: ID, type: STRING, direction: IN }
+  - operation_name: sel
+    action_type: SELECT
+    data_record: data
+    sql: |
+      SELECT LEVEL AS N FROM DUAL CONNECT BY LEVEL <= :CNT
+    fields:
+      - { data_field: CNT, param: CNT, type: INT, direction: IN }
+      - { data_field: N,   param: N,   type: INT }
+  - operation_name: upd2
+    action_type: UPDATE
+    data_record: data
+    sql: |
+      UPDATE TB_USER_V2 SET USER_ID = USER_ID WHERE USER_ID = :ID
+    fields:
+      - { data_field: ID, param: ID, type: STRING, direction: IN }

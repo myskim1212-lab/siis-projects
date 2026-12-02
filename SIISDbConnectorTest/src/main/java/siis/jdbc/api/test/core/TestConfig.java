@@ -26,9 +26,20 @@ public class TestConfig {
     }
     
     public static String getBaseUrl() {
-        return properties.getProperty("api.base.url", "http://localhost:8290/mi/jdbc/v1/");
+        return System.getProperty("api.base.url", properties.getProperty("api.base.url", "http://localhost:8290/mi/jdbc/v1/"));
     }
     
+    /**
+     * MI JVM 정보 API (SIISManagementApi). 기본값은 api.base.url 과 같은 호스트의 /mi/monitor/v1/jvminfo.
+     */
+    public static String getJvmInfoUrl() {
+        String configured = System.getProperty("monitor.jvminfo.url", properties.getProperty("monitor.jvminfo.url"));
+        if (configured != null && !configured.isBlank()) {
+            return configured;
+        }
+        return getBaseUrl().replaceFirst("/mi/jdbc/v1/?$", "/mi/monitor/v1/jvminfo");
+    }
+
     public static String getEndpoint(String endpoint) {
         return endPoint;
     }

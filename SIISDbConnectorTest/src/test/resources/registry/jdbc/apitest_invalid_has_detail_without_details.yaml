@@ -1,0 +1,17 @@
+# 설정 검증: has_detail=true 인데 detail_operations 없음
+api_name: apitest_invalid_has_detail_without_details
+
+target_system_key: SST0001_ORACLE
+target_system_name: SST0001_ORACLE
+target_jndi_name: jdbc/SST0001
+
+data_record_path: /operations
+operations:
+  - operation_name: ins
+    action_type: INSERT
+    data_record: data
+    has_detail: true
+    sql: |
+      INSERT INTO TB_USER_V2 (USER_ID) VALUES (:USER_ID)
+    fields:
+      - { data_field: USER_ID, param: USER_ID, type: STRING }

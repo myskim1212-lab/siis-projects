@@ -1,0 +1,22 @@
+# TC099: connection_read_timeout_ms 미설정 + 4초 SELECT → 앞선 API 가 건 1초 값을 물려받지 않아야 함(반납 시 원복 검증)
+api_name: read_timeout_slow_unset
+
+target_system_key: SST0001_ORACLE
+target_system_name: SST0001_ORACLE
+target_jndi_name: jdbc/SST0001
+
+stop_on_operation_error: true
+stop_on_row_error: true
+
+data_record_path: /operations
+
+operations:
+  - operation_name: sel_slow
+    action_type: SELECT
+    data_record: data
+    commit_action: COMMIT
+    commit_scope: ALL
+    sql: |
+      SELECT DBMS_PIPE.RECEIVE_MESSAGE('SIIS_RT_UNSET', 4) AS R FROM DUAL
+    fields:
+      - { data_field: R, param: R, type: INT }

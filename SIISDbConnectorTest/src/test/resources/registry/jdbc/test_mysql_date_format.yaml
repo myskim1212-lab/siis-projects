@@ -1,0 +1,105 @@
+api_name: test_mysql_date_format
+
+target_system_key: SST0004_MYSQL
+target_system_name: SST0004_MYSQL
+target_jndi_name: jdbc/SST0004
+
+batch_size: 500
+
+stop_on_operation_error: true
+stop_on_row_error: true
+
+data_record_path: /operations
+
+date_formats:
+  - yyyy-MM-dd
+  - yyyyMMdd
+
+timestamp_zone_strategy: UTC
+fixed_zone_id: "Asia/Seoul"
+
+timestamp_formats:
+  - yyyy-MM-dd'T'HH:mm:ss.SSSXXX
+
+timestamp_ntz_formats:
+  - yyyy-MM-dd'T'HH:mm:ss.SSS
+  - yyyy-MM-dd'T'HH:mm:ss
+  - yyyy-MM-dd HH:mm:ss
+
+operations:
+  # [1] 테스트 데이터 초기화
+  - operation_name: delete_date_format_test
+    action_type: DELETE
+    data_record: data
+    commit_action: CONTINUE
+    commit_scope: ALL
+    sql: |
+      DELETE FROM TB_USER_V2 WHERE USER_ID = :USER_ID
+    fields:
+      - { data_field: USER_ID, param: USER_ID, type: STRING }
+
+  # [2] INSERT: OPTIONAL_COL 에 DATE_FORMAT(:UPDATED_TS, '%Y-%m-%d %H:%i:%s') 저장
+  #   - 버그 수정 전: 'yyyy-MM-dd HH:mm:ss' 내 :mm :ss 가 파라미터로 오탐 → 로딩 실패
+  #   - 버그 수정 후: 문자열 리터럴 내 콜론 무시 → INSERT 정상 실행
+  - operation_name: insert_date_format_test
+    action_type: INSERT
+    data_record: data
+    commit_action: COMMIT
+    commit_scope: ALL
+    sql: |
+      INSERT INTO TB_USER_V2 (
+          USER_ID, USER_NAME, USER_NICK, USER_CODE, USER_DESC,
+          USER_AGE, USER_COUNT, USER_BIGINT, USER_SCORE, USER_RATE, USER_RATIO, USER_WEIGHT,
+          CREATED_DATE, UPDATED_TS, UPDATED_TZ, UPDATED_LTZ,
+          IS_ACTIVE, IS_DELETED, USER_PROFILE, META_JSON, TAGS, USER_XML,
+          OPTIONAL_COL
+      ) VALUES (
+          :USER_ID, :USER_NAME, :USER_NICK, :USER_CODE, :USER_DESC,
+          :USER_AGE, :USER_COUNT, :USER_BIGINT, :USER_SCORE, :USER_RATE, :USER_RATIO, :USER_WEIGHT,
+          :CREATED_DATE, :UPDATED_TS, :UPDATED_TZ, :UPDATED_LTZ,
+          :IS_ACTIVE, :IS_DELETED, :USER_PROFILE, :META_JSON, :TAGS, :USER_XML,
+          DATE_FORMAT(:UPDATED_TS, '%Y-%m-%d %H:%i:%s')
+      )
+    fields:
+      - { data_field: USER_ID,      param: USER_ID,      type: STRING }
+      - { data_field: USER_NAME,    param: USER_NAME,    type: STRING }
+      - { data_field: USER_NICK,    param: USER_NICK,    type: STRING }
+      - { data_field: USER_CODE,    param: USER_CODE,    type: STRING }
+      - { data_field: USER_DESC,    param: USER_DESC,    type: CLOB }
+      - { data_field: USER_AGE,     param: USER_AGE,     type: INT }
+      - { data_field: USER_COUNT,   param: USER_COUNT,   type: INT }
+      - { data_field: USER_BIGINT,  param: USER_BIGINT,  type: LONG }
+      - { data_field: USER_SCORE,   param: USER_SCORE,   type: DECIMAL }
+      - { data_field: USER_RATE,    param: USER_RATE,    type: FLOAT }
+      - { data_field: USER_RATIO,   param: USER_RATIO,   type: FLOAT }
+      - { data_field: USER_WEIGHT,  param: USER_WEIGHT,  type: DOUBLE }
+      - { data_field: CREATED_DATE, param: CREATED_DATE, type: DATE }
+      - { data_field: UPDATED_TS,   param: UPDATED_TS,   type: TIMESTAMP }
+      - { data_field: UPDATED_TZ,   param: UPDATED_TZ,   type: TIMESTAMP_WITH_TIMEZONE }
+      - { data_field: UPDATED_LTZ,  param: UPDATED_LTZ,  type: TIMESTAMP }
+      - { data_field: IS_ACTIVE,    param: IS_ACTIVE,    type: STRING }
+      - { data_field: IS_DELETED,   param: IS_DELETED,   type: STRING }
+      - { data_field: USER_PROFILE, param: USER_PROFILE, type: BLOB }
+      - { data_field: META_JSON,    param: META_JSON,    type: CLOB }
+      - { data_field: TAGS,         param: TAGS,         type: STRING }
+      - { data_field: USER_XML,     param: USER_XML,     type: CLOB }
+
+  # [3] SELECT: DATE_FORMAT(컬럼, '%Y-%m-%d %H:%i:%s') 사용
+  #   - 버그 수정 전: SELECT 컬럼 포맷 리터럴 내 :mm :ss 가 파라미터로 오탐 → 로딩 실패
+  #   - 버그 수정 후: FORMATTED_TS 로 날짜 포맷 결과 반환, OPTIONAL_COL 로 INSERT 시 저장값 검증
+  - operation_name: select_date_format_test
+    action_type: SELECT
+    data_record: data
+    commit_action: COMMIT
+    commit_scope: ALL
+    sql: |
+      SELECT USER_ID, USER_NAME,
+             DATE_FORMAT(UPDATED_TS, '%Y-%m-%d %H:%i:%s') AS FORMATTED_TS,
+             OPTIONAL_COL
+      FROM TB_USER_V2
+      WHERE USER_ID = :USER_ID
+    fields:
+      - { data_field: USER_ID,      param: USER_ID,      type: STRING, direction: INOUT }
+      - { data_field: USER_NAME,    param: USER_NAME,    type: STRING, direction: OUT }
+      - { data_field: FORMATTED_TS, param: FORMATTED_TS, type: STRING, direction: OUT }
+      - { data_field: OPTIONAL_COL, param: OPTIONAL_COL, type: STRING, direction: OUT }

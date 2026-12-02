@@ -7,6 +7,8 @@ import siis.jdbc.api.test.data.TestDataLoader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.fasterxml.jackson.databind.JsonNode;
 
@@ -2785,58 +2787,68 @@ public class FunctionalTest {
     // ==========================================================
     // TC089 ~ TC094 : CUSTOM-LOG-recordcount 응답 헤더 검증
     //
-    // 규칙:
-    //   - 최상위 오퍼레이션 중 DELETE/PROCEDURE는 대표 후보에서 스킵하고,
-    //     남은 첫 번째 오퍼레이션을 대표로 사용한다 (master/detail이면 master).
-    //   - INSERT/UPDATE/UPSERT : 수신 건수(requestRecordCount)
-    //   - SELECT                : 응답 건수(responseRecordCount)
-    //   - 모든 최상위 오퍼레이션이 DELETE/PROCEDURE뿐이면 : 빈 문자열("")
+    // 규칙 (실제로 처리된 전송 건수, 항상 숫자):
+    //   - 대표 오퍼레이션: 실행된 최상위 오퍼레이션 중 1) 첫 SELECT 2) 첫 INSERT/UPDATE/UPSERT
+    //     3) 첫 DELETE/PROCEDURE (master/detail이면 master). 없으면 "0"
+    //   - 성공+커밋: SELECT 응답 건수 / 그 외 수신 건수, 성공+롤백: 0, 실패: 성공 건수(ROW 부분 성공)
     //
     // 배포된 registry YAML(각 apiName.yaml)의 정확한 오퍼레이션 순서는 이 테스트
     // 프로젝트에서 직접 확인할 수 없으므로(서버 registry에만 존재), 응답 바디의
-    // "operations" 필드(LinkedHashMap 기반 → 실행 순서 보존)에서 DELETE/PROCEDURE를
-    // 건너뛰고 첫 번째 대표 오퍼레이션을 스스로 찾아 기대값을 계산하는
-    // 자기일관성(self-consistency) 방식으로 검증한다.
+    // "operations" 필드(LinkedHashMap 기반 → 실행 순서 보존)에서 위 우선순위로
+    // 대표 오퍼레이션을 스스로 찾아 기대값을 계산하는 자기일관성(self-consistency) 방식으로 검증한다.
     // ==========================================================
 
     private static final String RECORD_COUNT_HEADER = "CUSTOM-LOG-recordcount";
 
     /**
-     * 응답 바디의 "operations" 중 DELETE/PROCEDURE를 건너뛰고 남은 첫 번째(=대표) 오퍼레이션을 반환한다.
-     * 전부 DELETE/PROCEDURE뿐이면 null을 반환한다.
+     * 응답 바디의 "operations"(실행 순서, 스킵된 오퍼레이션은 빠져 있음)에서 대표 오퍼레이션을 고른다.
+     * 우선순위: 1) 첫 SELECT 2) 첫 INSERT/UPDATE/UPSERT 3) 첫 DELETE/PROCEDURE. 없으면 null.
      */
     private Map.Entry<String, JsonNode> representativeOperationEntry(ApiResponse response) {
         JsonNode operations = response.getJsonResponse().path("operations");
-        Iterator<Map.Entry<String, JsonNode>> fields = operations.fields();
-        assertThat(fields.hasNext())
+        assertThat(operations.fields().hasNext())
             .as("응답에 operations가 최소 1건 있어야 함")
             .isTrue();
 
-        while (fields.hasNext()) {
-            Map.Entry<String, JsonNode> entry = fields.next();
-            String actionType = entry.getValue().path("actionType").asText();
-            if (!"DELETE".equals(actionType) && !"PROCEDURE".equals(actionType)) {
-                return entry;
+        List<List<String>> priorities = List.of(
+            List.of("SELECT"),
+            List.of("INSERT", "UPDATE", "UPSERT"),
+            List.of("DELETE", "PROCEDURE"));
+        for (List<String> types : priorities) {
+            Iterator<Map.Entry<String, JsonNode>> fields = operations.fields();
+            while (fields.hasNext()) {
+                Map.Entry<String, JsonNode> entry = fields.next();
+                if (types.contains(entry.getValue().path("actionType").asText())) {
+                    return entry;
+                }
             }
         }
-        return null; // 전부 DELETE/PROCEDURE
-    }
-
-    private String expectedRecordCountHeaderFor(Map.Entry<String, JsonNode> representative) {
-        if (representative == null) {
-            return "";
-        }
-        JsonNode op = representative.getValue();
-        String actionType = op.path("actionType").asText();
-        if ("SELECT".equals(actionType)) {
-            return String.valueOf(op.path("responseRecordCount").asInt());
-        }
-        return String.valueOf(op.path("requestRecordCount").asInt()); // INSERT/UPDATE/UPSERT
+        return null;
     }
 
     /**
-     * 응답 바디에서 DELETE/PROCEDURE를 건너뛴 대표 오퍼레이션을 찾아
-     * CUSTOM-LOG-recordcount 헤더의 기대값을 계산한다.
+     * 대표 오퍼레이션의 처리 건수(전송 건수 기준):
+     * 성공+커밋 → SELECT 응답 건수 / 그 외 수신 건수, 성공+롤백 → 0, 실패 → 성공 건수(ROW 부분 성공), 대표 없음 → 0
+     */
+    private String expectedRecordCountHeaderFor(Map.Entry<String, JsonNode> representative) {
+        if (representative == null) {
+            return "0";
+        }
+        JsonNode op = representative.getValue();
+        if (!op.path("success").asBoolean()) {
+            return String.valueOf(Math.max(op.path("successCount").asInt(), 0));
+        }
+        if (!op.path("committed").asBoolean()) {
+            return "0";
+        }
+        if ("SELECT".equals(op.path("actionType").asText())) {
+            return String.valueOf(op.path("responseRecordCount").asInt());
+        }
+        return String.valueOf(op.path("requestRecordCount").asInt());
+    }
+
+    /**
+     * 응답 바디에서 대표 오퍼레이션을 찾아 CUSTOM-LOG-recordcount 헤더의 기대값을 계산한다.
      */
     private String computeExpectedRecordCountHeader(ApiResponse response) {
         return expectedRecordCountHeaderFor(representativeOperationEntry(response));
@@ -3017,6 +3029,408 @@ public class FunctionalTest {
         log.info("TC095 - PASSED");
     }
 
+    // ─────────────────────────────────────────────────────────────────────────
+    // connection_read_timeout_ms : 커넥션 획득 후 setNetworkTimeout 적용, 반납 시 원복
+    //
+    // 호출하는 API 의 설정 YAML 은 src/test/resources/registry/jdbc/read_timeout_*.yaml 이며,
+    // MI 의 registry/config/jdbc 에 배치해야 한다(deploy-test-registry.ps1 참고).
+    // 느린 SQL 은 DB 객체 없이 DBMS_PIPE.RECEIVE_MESSAGE(pipe, 초) 로 만든다(메시지가 없으면 그 초만큼 대기).
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private static final String READ_TIMEOUT_BODY = "{\"operations\":{\"%s\":{\"data\":[{}]}}}";
+
+    private ApiResponse callReadTimeoutApi(String apiName, String operationName) {
+        TestConfig.setEndpoint(apiName + "/dbconnector");
+        endpoint = TestConfig.getEndpoint(endpoint);
+        return apiClient.callApi(endpoint, null, String.format(READ_TIMEOUT_BODY, operationName));
+    }
+
+    @Test
+    @Order(96)
+    @DisplayName("TC096 - connection_read_timeout_ms(1000) 설정 + 즉시 끝나는 SELECT → 정상 처리 (타임아웃 적용이 정상 경로를 깨지 않음)")
+    void testReadTimeoutFastSelect() {
+        log.info("Running TC096 - read timeout configured, fast SELECT");
+
+        ApiResponse response = callReadTimeoutApi("read_timeout_fast_1s", "sel_fast");
+
+        assertThat(response.isSuccess()).isTrue();
+        assertThat(response.getCode()).isEqualTo("S000");
+        assertThat(response.isOperationSuccess("sel_fast")).isTrue();
+        assertThat(response.getResultRowCount("sel_fast")).isEqualTo(1);
+        assertThat(response.getResultValue("sel_fast", 0, "R").toString()).isEqualTo("1");
+
+        log.info("TC096 - PASSED");
+    }
+
+    @Test
+    @Order(97)
+    @DisplayName("TC097 - connection_read_timeout_ms(1000) + 4초 걸리는 SELECT → 타임아웃으로 빠르게 실패 (4초를 기다리지 않음)")
+    void testReadTimeoutCutsSlowSelect() {
+        log.info("Running TC097 - read timeout 1s, slow SELECT (4s)");
+
+        long start = System.nanoTime();
+        ApiResponse response = callReadTimeoutApi("read_timeout_slow_1s", "sel_slow");
+        long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+        log.info("TC097 elapsed={}ms, status={}, code={}", elapsedMs, response.getStatusCode(), response.getCode());
+
+        // 4초짜리 SQL 이 1초 타임아웃에 끊겨 실패해야 한다. 끝까지 기다렸다면(약 4초 이상) 타임아웃이 적용되지 않은 것이다.
+        assertThat(response.isSuccess()).isFalse();
+        assertThat(elapsedMs).as("타임아웃(1초)에서 끊겨야 하므로 SQL 실행시간(4초)보다 훨씬 빨리 응답해야 한다").isLessThan(3500);
+
+        log.info("TC097 - PASSED");
+    }
+
+    @Test
+    @Order(98)
+    @DisplayName("TC098 - connection_read_timeout_ms(10000)가 SQL(2초)보다 크면 정상 처리 (타임아웃이 정상 SQL 을 끊지 않음)")
+    void testReadTimeoutLargerThanSqlDoesNotCut() {
+        log.info("Running TC098 - read timeout 10s, SELECT takes 2s");
+
+        long start = System.nanoTime();
+        ApiResponse response = callReadTimeoutApi("read_timeout_wide_10s", "sel_slow");
+        long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+        log.info("TC098 elapsed={}ms", elapsedMs);
+
+        assertThat(response.isSuccess()).isTrue();
+        assertThat(response.getCode()).isEqualTo("S000");
+        assertThat(response.isOperationSuccess("sel_slow")).isTrue();
+        // RECEIVE_MESSAGE 는 시간 초과 시 1 을 반환 → 실제로 2초 가까이 기다렸다가 정상 반환했다는 증거
+        assertThat(response.getResultValue("sel_slow", 0, "R").toString()).isEqualTo("1");
+        assertThat(elapsedMs).isGreaterThanOrEqualTo(1800);
+
+        log.info("TC098 - PASSED");
+    }
+
+    @Test
+    @Order(99)
+    @DisplayName("TC099 - 반납 시 원복: 1초 타임아웃을 걸었다 반납한 커넥션을 타임아웃 미설정 API 가 재사용해도 4초 SQL 이 성공한다")
+    void testReadTimeoutRestoredOnReturn() {
+        log.info("Running TC099 - network timeout restored when connection returns to pool");
+
+        // 1) 1초 타임아웃을 거는 API 를 여러 번 호출해, 풀의 유휴 커넥션 전부가 한 번씩 1초 값을 걸었다 반납되게 한다
+        //    (풀은 FIFO 로 유휴 커넥션을 돌려쓰므로 유휴 커넥션 수보다 많이 호출하면 모두 거친다).
+        for (int i = 0; i < 15; i++) {
+            ApiResponse fast = callReadTimeoutApi("read_timeout_fast_1s", "sel_fast");
+            assertThat(fast.isSuccess()).as("사전 호출 %d 회차", i + 1).isTrue();
+        }
+
+        // 2) 타임아웃을 설정하지 않은 API 로 4초 SQL 호출. 원복이 안 되면 앞선 API 가 남긴 1초 값을 물려받아 1초에 끊긴다.
+        long start = System.nanoTime();
+        ApiResponse response = callReadTimeoutApi("read_timeout_slow_unset", "sel_slow");
+        long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+        log.info("TC099 elapsed={}ms", elapsedMs);
+
+        assertThat(response.isSuccess())
+                .as("타임아웃 미설정 API 가 앞선 API 의 1초 타임아웃을 물려받아 끊겼다면 반납 시 원복이 동작하지 않는 것이다")
+                .isTrue();
+        assertThat(response.getCode()).isEqualTo("S000");
+        assertThat(response.getResultValue("sel_slow", 0, "R").toString()).isEqualTo("1");
+        assertThat(elapsedMs).isGreaterThanOrEqualTo(3500);
+
+        log.info("TC099 - PASSED");
+    }
+    @Test
+    @Order(100)
+    @DisplayName("TC100 - CUSTOM-LOG-recordcount 헤더 : 앞선 오퍼레이션이 레코드 노드 없음으로 스킵되면 실제 실행된 다음 오퍼레이션 건수 반영")
+    void testRecordCountHeader_leadingSkippedOperationUsesNextExecuted() {
+        log.info("Running TC100 - Record count header skips operations skipped for missing record node");
+
+        // 운영 SDI_GIWMS_EC_IF_LL3063 재현: 선행 오퍼레이션(SELECT)이 레코드 노드 없음으로 스킵되고
+        // 뒤의 UPSERT만 실행됐는데 헤더가 스킵된 선행 오퍼레이션 기준 "0"으로 기록되던 문제.
+        // upsert_tb_user_v2: delete → insert → upsert 중 payload에 upsert 노드만 넣어 delete/insert를 스킵시킨다.
+        dbinit();
+
+        TestConfig.setEndpoint("upsert_tb_user_v2/dbconnector");
+        endpoint = TestConfig.getEndpoint(endpoint);
+        ApiResponse response = apiClient.callApi(endpoint, null, TestDataLoader.loadJson("TC100.json"));
+
+        assertThat(response.isSuccess()).isTrue();
+        // 레코드 노드가 없어 스킵된 오퍼레이션은 응답 operations에서 제외된다
+        assertThat(response.getOperation("delete_tb_user_v2")).as("delete_tb_user_v2는 스킵되어야 함").isNull();
+        assertThat(response.getOperation("insert_tb_user_v2")).as("insert_tb_user_v2는 스킵되어야 함").isNull();
+        assertThat(response.isOperationSuccess("upsert_tb_user_v2")).isTrue();
+        assertThat(response.getOperation("upsert_tb_user_v2").path("requestRecordCount").asInt()).isEqualTo(2);
+
+        String header = response.getHeader("CUSTOM-LOG-recordcount");
+        assertThat(header)
+                .as("스킵된 insert_tb_user_v2(0)가 아니라 실행된 upsert_tb_user_v2의 수신 건수가 반영되어야 함")
+                .isEqualTo("2");
+
+        log.info("TC100 - PASSED (recordcount header='{}')", header);
+    }
+
+    // =========================================================
+    // TC101~TC103 : 대용량 CLOB (1MB ~ 10MB, 1MB 씩 증가)
+    //   clob_size_clob   : USER_DESC 를 구성파일에서 type: CLOB   으로 정의 (INSERT/SELECT 모두)
+    //   clob_size_string : USER_DESC 를 구성파일에서 type: STRING 으로 정의 (INSERT/SELECT 모두)
+    //   두 API 모두 DB 컬럼은 TB_USER_V2.USER_DESC (CLOB). INSERT 경로와 SELECT 경로를 따로 검증한다.
+    // =========================================================
+
+    private static final int ONE_MB = 1024 * 1024;
+    /** 10MB 요청/응답 왕복을 고려한 요청 타임아웃 (기본 30초로는 부족할 수 있음) */
+    private static final int LARGE_CLOB_TIMEOUT_MS = 300_000;
+    private static final String CLOB_TEST_USER_ID = "CLOB_SIZE_TEST";
+    private static final String CLOB_API = "clob_size_clob";
+    private static final String STRING_API = "clob_size_string";
+
+    @ParameterizedTest(name = "TC101 - 구성파일 CLOB 로 INSERT → CLOB 로 SELECT / {0}MB")
+    @Order(101)
+    @ValueSource(ints = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+    @DisplayName("TC101 - CLOB 컬럼(구성파일 type: CLOB) 1MB~10MB INSERT 후 SELECT 무결성 검증")
+    void testLargeClobBySize_clobType(int sizeMb) {
+        runLargeClobRoundTrip("TC101", CLOB_API, CLOB_API, sizeMb);
+    }
+
+    @ParameterizedTest(name = "TC102 - 구성파일 STRING 으로 INSERT → CLOB 로 SELECT / {0}MB")
+    @Order(102)
+    @ValueSource(ints = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+    @DisplayName("TC102 - CLOB 컬럼을 구성파일에서 STRING 으로 정의해 1MB~10MB INSERT (저장 값 무결성 검증)")
+    void testLargeClobBySize_stringTypeInsert(int sizeMb) {
+        runLargeClobRoundTrip("TC102", STRING_API, CLOB_API, sizeMb);
+    }
+
+    @ParameterizedTest(name = "TC103 - 구성파일 CLOB 으로 INSERT → STRING 으로 SELECT / {0}MB")
+    @Order(103)
+    @ValueSource(ints = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+    @DisplayName("TC103 - CLOB 컬럼을 구성파일에서 STRING 으로 정의해 1MB~10MB SELECT (조회 값 무결성 검증)")
+    void testLargeClobBySize_stringTypeSelect(int sizeMb) {
+        runLargeClobRoundTrip("TC103", CLOB_API, STRING_API, sizeMb);
+    }
+
+    /**
+     * 1) insertApi 로 DELETE → INSERT (sizeMb 크기 ASCII 문자열, 1문자=1바이트)
+     * 2) selectApi 로 SELECT 해 DB 저장 길이(DBMS_LOB.GETLENGTH)와 돌려받은 내용 전체가 보낸 값과 같은지 확인
+     */
+    private void runLargeClobRoundTrip(String tc, String insertApi, String selectApi, int sizeMb) {
+        int length = sizeMb * ONE_MB;
+        log.info("Running {} - insert={} select={} {}MB ({} chars)", tc, insertApi, selectApi, sizeMb, length);
+
+        String payload = buildClobPayload(length);
+
+        Map<String, Object> idRow = new HashMap<>();
+        idRow.put("USER_ID", CLOB_TEST_USER_ID);
+
+        Map<String, Object> insRow = new HashMap<>();
+        insRow.put("USER_ID", CLOB_TEST_USER_ID);
+        insRow.put("USER_NAME", tc + "_" + sizeMb + "MB");
+        insRow.put("USER_DESC", payload);
+
+        Map<String, Object> insOps = new LinkedHashMap<>();
+        insOps.put("del_clob", Map.of("data", List.of(idRow)));
+        insOps.put("ins_clob", Map.of("data", List.of(insRow)));
+        // sel_clob 노드는 보내지 않는다 → SELECT 는 스킵
+        Map<String, Object> selOps = Map.of("sel_clob", Map.of("data", List.of(idRow)));
+
+        try (JdbcApiClient client = new JdbcApiClient(TestConfig.getBaseUrl(), LARGE_CLOB_TIMEOUT_MS)) {
+            // 1) INSERT
+            long t0 = System.nanoTime();
+            ApiResponse ins = client.callApi(insertApi + "/dbconnector", Map.of("operations", insOps), null);
+            long insMs = (System.nanoTime() - t0) / 1_000_000;
+            assertThat(ins.isSuccess())
+                    .as("%s %dMB INSERT(%s) 실패: %s", tc, sizeMb, insertApi, describe(ins))
+                    .isTrue();
+            assertThat(ins.getCode()).as("%s %dMB INSERT 응답코드: %s", tc, sizeMb, describe(ins)).isEqualTo("S000");
+            assertThat(ins.isOperationSuccess("ins_clob")).isTrue();
+            assertThat(ins.getAffectedRows("ins_clob")).isEqualTo(1);
+
+            // 2) SELECT
+            long t1 = System.nanoTime();
+            ApiResponse sel = client.callApi(selectApi + "/dbconnector", Map.of("operations", selOps), null);
+            long selMs = (System.nanoTime() - t1) / 1_000_000;
+            assertThat(sel.isSuccess())
+                    .as("%s %dMB SELECT(%s) 실패: %s", tc, sizeMb, selectApi, describe(sel))
+                    .isTrue();
+            assertThat(sel.getCode()).as("%s %dMB SELECT 응답코드: %s", tc, sizeMb, describe(sel)).isEqualTo("S000");
+            assertThat(sel.isOperationSuccess("sel_clob")).isTrue();
+            assertThat(sel.getResultRowCount("sel_clob")).isEqualTo(1);
+
+            Object dbLen = sel.getResultValue("sel_clob", 0, "DESC_LEN");
+            assertThat(dbLen).as("DBMS_LOB.GETLENGTH(USER_DESC)").isNotNull();
+            assertThat(Long.parseLong(dbLen.toString()))
+                    .as("%s %dMB: DB 에 저장된 CLOB 길이", tc, sizeMb)
+                    .isEqualTo(length);
+
+            // 전체 내용 비교 — 실패 시 10MB 를 출력하지 않도록 첫 불일치 위치만 보고
+            String returned = sel.getResultStringValue("sel_clob", 0, "USER_DESC");
+            assertThat(returned).as("SELECT 한 USER_DESC").isNotNull();
+            assertThat(returned.length()).as("%s %dMB: 응답 USER_DESC 길이", tc, sizeMb).isEqualTo(length);
+            assertThat(firstMismatch(payload, returned))
+                    .as("%s %dMB: 보낸 값과 돌려받은 값의 첫 불일치 위치 (-1 이면 동일)", tc, sizeMb)
+                    .isEqualTo(-1);
+
+            log.info("{} - {}MB PASSED (insert={}ms, select={}ms)", tc, sizeMb, insMs, selMs);
+        } finally {
+            cleanupClobRow();
+        }
+    }
+
+    /** 실패 메시지용 응답 요약 (본문은 앞부분만) */
+    private static String describe(ApiResponse r) {
+        return "status=" + r.getStatusCode() + ", error=" + r.getErrorMessage()
+                + ", body=" + abbreviate(r.getResponseBody(), 1500);
+    }
+
+    // =========================================================
+    // TC104/TC105 : ORA-03146 재현 시도 — 한 배치에 여러 행 (크기 혼합·32KB 경계·한글·NULL)
+    //   INSERT 는 한 건이어도 addBatch/executeBatch 로 실행되므로, 한 요청에 여러 행을 넣으면
+    //   한 배치 안에서 행마다 다른 크기의 문자열이 바인딩된다.
+    //   TC104 = 구성파일 STRING (setObject VARCHAR), TC105 = 구성파일 CLOB (setClob, 대조군)
+    //   저장 결과는 둘 다 clob_size_clob 의 SELECT 로 행마다 검증한다.
+    // =========================================================
+
+    /** 시나리오 → 행별 값 정의. "A:n" = ASCII n자, "K:n" = 한글 n자(3바이트/자), "NULL" = null */
+    private static final Map<String, String[]> BATCH_SCENARIOS = new LinkedHashMap<>();
+    static {
+        BATCH_SCENARIOS.put("ascii_mixed",      new String[]{"A:1024", "A:40000", "A:1024", "A:1048576", "A:100"});
+        BATCH_SCENARIOS.put("ascii_boundary",   new String[]{"A:10", "A:4000", "A:4001", "A:32766", "A:32767", "A:32768", "A:65536"});
+        BATCH_SCENARIOS.put("large_then_small", new String[]{"A:1048576", "A:10", "A:40000", "A:10"});
+        BATCH_SCENARIOS.put("korean_33kb",      new String[]{"K:11000"});
+        BATCH_SCENARIOS.put("korean_boundary",  new String[]{"K:1333", "K:1334", "K:10922", "K:10923"});
+        BATCH_SCENARIOS.put("korean_mixed",     new String[]{"K:100", "K:11000", "K:100", "K:400000"});
+        BATCH_SCENARIOS.put("null_mixed",       new String[]{"NULL", "A:40000", "NULL", "A:1048576", "A:10"});
+    }
+
+    static java.util.stream.Stream<String> batchScenarios() {
+        return BATCH_SCENARIOS.keySet().stream();
+    }
+
+    @ParameterizedTest(name = "TC104 - 구성파일 STRING / 배치 시나리오 {0}")
+    @Order(104)
+    @org.junit.jupiter.params.provider.MethodSource("batchScenarios")
+    @DisplayName("TC104 - CLOB 컬럼을 STRING 으로 정의해 한 배치에 크기 혼합 행 INSERT (ORA-03146 재현 시도)")
+    void testClobBatchMixed_stringType(String scenario) {
+        runClobBatchScenario("TC104", STRING_API, scenario);
+    }
+
+    @ParameterizedTest(name = "TC105 - 구성파일 CLOB / 배치 시나리오 {0}")
+    @Order(105)
+    @org.junit.jupiter.params.provider.MethodSource("batchScenarios")
+    @DisplayName("TC105 - CLOB 컬럼을 CLOB 으로 정의해 한 배치에 크기 혼합 행 INSERT (TC104 대조군)")
+    void testClobBatchMixed_clobType(String scenario) {
+        runClobBatchScenario("TC105", CLOB_API, scenario);
+    }
+
+    private void runClobBatchScenario(String tc, String insertApi, String scenario) {
+        String[] specs = BATCH_SCENARIOS.get(scenario);
+        log.info("Running {} - insert={} scenario={} rows={}", tc, insertApi, scenario, Arrays.toString(specs));
+
+        List<String> ids = new ArrayList<>();
+        List<String> values = new ArrayList<>();
+        List<Map<String, Object>> delRows = new ArrayList<>();
+        List<Map<String, Object>> insRows = new ArrayList<>();
+        for (int i = 0; i < specs.length; i++) {
+            String id = CLOB_TEST_USER_ID + "_" + (i + 1);
+            String value = buildSpecValue(specs[i]);
+            ids.add(id);
+            values.add(value);
+            Map<String, Object> d = new HashMap<>();
+            d.put("USER_ID", id);
+            delRows.add(d);
+            Map<String, Object> r = new HashMap<>();
+            r.put("USER_ID", id);
+            r.put("USER_NAME", tc + "_" + scenario + "_" + (i + 1));
+            r.put("USER_DESC", value);   // null 이면 JSON null
+            insRows.add(r);
+        }
+
+        Map<String, Object> insOps = new LinkedHashMap<>();
+        insOps.put("del_clob", Map.of("data", delRows));
+        insOps.put("ins_clob", Map.of("data", insRows));
+
+        try (JdbcApiClient client = new JdbcApiClient(TestConfig.getBaseUrl(), LARGE_CLOB_TIMEOUT_MS)) {
+            ApiResponse ins = client.callApi(insertApi + "/dbconnector", Map.of("operations", insOps), null);
+            String body = ins.getResponseBody();
+            if (body != null && body.contains("ORA-03146")) {
+                log.warn("{} {} : ORA-03146 발생 → {}", tc, scenario, abbreviate(body, 800));
+            }
+            assertThat(ins.isSuccess())
+                    .as("%s %s INSERT(%s) 실패: %s", tc, scenario, insertApi, describe(ins))
+                    .isTrue();
+            assertThat(ins.getAffectedRows("ins_clob")).isEqualTo(specs.length);
+
+            // 행마다 CLOB API 로 조회해 저장 길이와 내용 확인
+            for (int i = 0; i < specs.length; i++) {
+                Map<String, Object> idRow = new HashMap<>();
+                idRow.put("USER_ID", ids.get(i));
+                ApiResponse sel = client.callApi(CLOB_API + "/dbconnector",
+                        Map.of("operations", Map.of("sel_clob", Map.of("data", List.of(idRow)))), null);
+                assertThat(sel.isSuccess()).as("%s %s 행%d SELECT 실패: %s", tc, scenario, i + 1, describe(sel)).isTrue();
+                assertThat(sel.getResultRowCount("sel_clob")).as("%s %s 행%d 조회 건수", tc, scenario, i + 1).isEqualTo(1);
+
+                String expected = values.get(i);
+                Object dbLen = sel.getResultValue("sel_clob", 0, "DESC_LEN");
+                String returned = sel.getResultStringValue("sel_clob", 0, "USER_DESC");
+                if (expected == null) {
+                    assertThat(dbLen).as("%s %s 행%d(NULL) 길이", tc, scenario, i + 1).isNull();
+                    assertThat(returned).as("%s %s 행%d(NULL) 값", tc, scenario, i + 1).isNull();
+                    continue;
+                }
+                assertThat(dbLen).as("%s %s 행%d(%s) DB 길이", tc, scenario, i + 1, specs[i]).isNotNull();
+                assertThat(Long.parseLong(dbLen.toString()))
+                        .as("%s %s 행%d(%s) DB 저장 길이(문자수)", tc, scenario, i + 1, specs[i])
+                        .isEqualTo(expected.length());
+                assertThat(returned).isNotNull();
+                assertThat(firstMismatch(expected, returned))
+                        .as("%s %s 행%d(%s) 첫 불일치 위치 (-1 이면 동일)", tc, scenario, i + 1, specs[i])
+                        .isEqualTo(-1);
+            }
+            log.info("{} - {} PASSED", tc, scenario);
+        } finally {
+            Map<String, Object> body = Map.of("operations", Map.of("del_clob", Map.of("data", delRows)));
+            ApiResponse r = apiClient.callApi(CLOB_API + "/dbconnector", body, null);
+            if (!r.isSuccess()) log.warn("CLOB 배치 테스트 행 정리 실패: {}", abbreviate(r.getResponseBody(), 500));
+        }
+    }
+
+    /** "A:n" ASCII n자 / "K:n" 한글 n자 / "NULL" */
+    private static String buildSpecValue(String spec) {
+        if ("NULL".equals(spec)) return null;
+        int n = Integer.parseInt(spec.substring(2));
+        if (spec.startsWith("A:")) return buildClobPayload(n);
+        StringBuilder sb = new StringBuilder(n);
+        for (int i = 0; i < n; i++) {
+            sb.append((char) (0xAC00 + ((i * 31 + i / 1000) % 11172)));   // 가~힣
+        }
+        return sb.toString();
+    }
+
+    /** 위치마다 값이 달라 잘림·밀림이 생기면 바로 드러나는 ASCII 문자열 (앞/뒤 표식 포함) */
+    private static String buildClobPayload(int length) {
+        StringBuilder sb = new StringBuilder(length);
+        String head = "<<CLOB-START>>";
+        String tail = "<<CLOB-END>>";
+        sb.append(head);
+        for (int i = sb.length(); i < length - tail.length(); i++) {
+            sb.append((char) ('A' + ((i * 7 + i / 1000) % 26)));
+        }
+        sb.append(tail);
+        return sb.toString();
+    }
+
+    private static String abbreviate(String s, int max) {
+        if (s == null || s.length() <= max) return s;
+        return s.substring(0, max) + "...(" + s.length() + " chars)";
+    }
+
+    private static int firstMismatch(String expected, String actual) {
+        int n = Math.min(expected.length(), actual.length());
+        for (int i = 0; i < n; i++) {
+            if (expected.charAt(i) != actual.charAt(i)) return i;
+        }
+        return expected.length() == actual.length() ? -1 : n;
+    }
+
+    /** 테스트 행 삭제 (del_clob 노드만 보내 INSERT/SELECT 는 스킵) */
+    private void cleanupClobRow() {
+        Map<String, Object> idRow = new HashMap<>();
+        idRow.put("USER_ID", CLOB_TEST_USER_ID);
+        Map<String, Object> body = Map.of("operations", Map.of("del_clob", Map.of("data", List.of(idRow))));
+        ApiResponse r = apiClient.callApi(CLOB_API + "/dbconnector", body, null);
+        if (!r.isSuccess()) {
+            log.warn("CLOB 테스트 행 정리 실패: {}", r.getResponseBody());
+        }
+    }
+
     private void dbinit() {
         log.info("DB Initialize");
 
@@ -3028,5 +3442,151 @@ public class FunctionalTest {
         // When
         ApiResponse response = apiClient.callApi(endpoint, null, inputJson);
 
+    }
+
+    // =========================================================
+    // TC106~TC107 : CUSTOM-LOG-recordcount 헤더 — SELECT 우선 / 처리 0건은 "0"
+    //   apitest_rc_usu      : UPDATE(upd1) → SELECT(sel, CONNECT BY LEVEL <= :CNT) → UPDATE(upd2), 데이터 변경 없음
+    //   apitest_rc_del_only : 단독 DELETE (WHERE 1 = 0, 파라미터 없음)
+    // =========================================================
+
+    private String recordCountHeaderOf(String api, String body) {
+        TestConfig.setEndpoint(api + "/dbconnector");
+        endpoint = TestConfig.getEndpoint(endpoint);
+        ApiResponse response = apiClient.callApi(endpoint, null, body);
+        assertThat(response.isSuccess()).as("%s 호출 성공 (body=%s)", api, body).isTrue();
+        String header = response.getHeader(RECORD_COUNT_HEADER);
+        assertThat(header).as("헤더는 항상 세팅되어야 함").isNotNull();
+        assertThat(header).isEqualTo(computeExpectedRecordCountHeader(response));
+        return header;
+    }
+
+    @Test
+    @Order(106)
+    @DisplayName("TC106 - CUSTOM-LOG-recordcount 헤더 : UPDATE → SELECT → UPDATE 는 SELECT 응답 건수 반영")
+    void testRecordCountHeader_selectHasPriorityOverUpdate() {
+        String api = "apitest_rc_usu";
+        assertThat(recordCountHeaderOf(api, "{\"operations\":{\"sel\":{\"data\":[{\"CNT\":5}]}}}"))
+                .as("SELECT만").isEqualTo("5");
+        assertThat(recordCountHeaderOf(api,
+                "{\"operations\":{\"upd1\":{\"data\":[{\"ID\":\"X\"}]},\"sel\":{\"data\":[{\"CNT\":5}]}}}"))
+                .as("UPDATE 1건 + SELECT 5건 → SELECT 건수").isEqualTo("5");
+        assertThat(recordCountHeaderOf(api,
+                "{\"operations\":{\"upd1\":{\"data\":[{\"ID\":\"X\"},{\"ID\":\"Y\"}]},"
+                + "\"sel\":{\"data\":[{\"CNT\":20}]},\"upd2\":{\"data\":[{\"ID\":\"Z\"}]}}}"))
+                .as("UPDATE 2건 + SELECT 20건 + UPDATE 1건 → SELECT 건수").isEqualTo("20");
+        assertThat(recordCountHeaderOf(api,
+                "{\"operations\":{\"upd1\":{\"data\":[{\"ID\":\"X\"},{\"ID\":\"Y\"},{\"ID\":\"Z\"}]}}}"))
+                .as("SELECT 스킵 → UPDATE 수신 건수").isEqualTo("3");
+        log.info("TC106 - PASSED");
+    }
+
+    @Test
+    @Order(107)
+    @DisplayName("TC107 - CUSTOM-LOG-recordcount 헤더 : 단독 DELETE 데이터 없음 → \"0\" (빈 값 아님)")
+    void testRecordCountHeader_deleteWithoutDataIsZero() {
+        String api = "apitest_rc_del_only";
+        assertThat(recordCountHeaderOf(api, "{\"operations\":{\"del\":{\"data\":[]}}}"))
+                .as("데이터 없이 실행").isEqualTo("0");
+        assertThat(recordCountHeaderOf(api, "{\"operations\":{\"del\":{\"data\":[{},{}]}}}"))
+                .as("2건 수신").isEqualTo("2");
+        log.info("TC107 - PASSED");
+    }
+
+    // =========================================================
+    // TC108~TC110 : CUSTOM-LOG-recordcount 헤더 — 오퍼레이션 조합별 검증
+    //   apitest_rc_combo     : del, ins, upd, sel, ups, sel2, proc, proc0, del0, failsel (데이터 변경 없음)
+    //                          요청에 넣은 노드만 실행되고 나머지는 스킵된다.
+    //   apitest_rc_rowcommit : upd_row (commit_scope ROW, stop_on_row_error false), :Z=0 인 행만 실패
+    //   기대값은 규칙에서 직접 계산한 고정값이며, 응답 operations 기반 자기일관성 계산과도 같아야 한다.
+    // =========================================================
+
+    static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> recordCountSuccessCombos() {
+        return java.util.stream.Stream.of(
+            // 단독 오퍼레이션
+            rcCase("SELECT 단독",                 "\"sel\":{\"data\":[{\"CNT\":7}]}", "7"),
+            rcCase("INSERT 단독 3건",             "\"ins\":{\"data\":[{\"ID\":\"a\"},{\"ID\":\"b\"},{\"ID\":\"c\"}]}", "3"),
+            rcCase("UPDATE 단독 2건",             "\"upd\":{\"data\":[{\"ID\":\"a\"},{\"ID\":\"b\"}]}", "2"),
+            rcCase("UPSERT 단독 1건",             "\"ups\":{\"data\":[{\"ID\":\"a\"}]}", "1"),
+            rcCase("DELETE 단독 2건",             "\"del\":{\"data\":[{\"ID\":\"a\"},{\"ID\":\"b\"}]}", "2"),
+            rcCase("PROCEDURE 단독 2건",          "\"proc\":{\"data\":[{\"MSG\":\"a\"},{\"MSG\":\"b\"}]}", "2"),
+            rcCase("DELETE 데이터 없음",          "\"del0\":{\"data\":[]}", "0"),
+            rcCase("PROCEDURE 데이터 없음",       "\"proc0\":{\"data\":[]}", "0"),
+            rcCase("DELETE+PROCEDURE 데이터 없음", "\"del0\":{\"data\":[]},\"proc0\":{\"data\":[]}", "0"),
+            // SELECT 우선
+            rcCase("INSERT 1 → SELECT 4",         "\"ins\":{\"data\":[{\"ID\":\"a\"}]},\"sel\":{\"data\":[{\"CNT\":4}]}", "4"),
+            rcCase("UPDATE 2 → SELECT 5 → UPSERT 1",
+                    "\"upd\":{\"data\":[{\"ID\":\"a\"},{\"ID\":\"b\"}]},\"sel\":{\"data\":[{\"CNT\":5}]},\"ups\":{\"data\":[{\"ID\":\"c\"}]}", "5"),
+            rcCase("SELECT 2 → DELETE 1",         "\"sel\":{\"data\":[{\"CNT\":2}]},\"del\":{\"data\":[{\"ID\":\"a\"}]}", "2"),
+            rcCase("SELECT 3 → SELECT 9 (첫 SELECT)", "\"sel\":{\"data\":[{\"CNT\":3}]},\"sel2\":{\"data\":[{\"CNT\":9}]}", "3"),
+            rcCase("SELECT 스킵, SELECT2 9만 실행", "\"sel2\":{\"data\":[{\"CNT\":9}]}", "9"),
+            // DML 우선 (DELETE/PROCEDURE 보다)
+            rcCase("DELETE 1 → INSERT 3",         "\"del\":{\"data\":[{\"ID\":\"a\"}]},\"ins\":{\"data\":[{\"ID\":\"a\"},{\"ID\":\"b\"},{\"ID\":\"c\"}]}", "3"),
+            rcCase("UPSERT 2 → PROCEDURE 1",      "\"ups\":{\"data\":[{\"ID\":\"a\"},{\"ID\":\"b\"}]},\"proc\":{\"data\":[{\"MSG\":\"x\"}]}", "2"),
+            rcCase("INSERT 2 → UPDATE 3 (첫 DML)", "\"ins\":{\"data\":[{\"ID\":\"a\"},{\"ID\":\"b\"}]},\"upd\":{\"data\":[{\"ID\":\"a\"},{\"ID\":\"b\"},{\"ID\":\"c\"}]}", "2"),
+            rcCase("INSERT 스킵, UPDATE 3 → UPSERT 1", "\"upd\":{\"data\":[{\"ID\":\"a\"},{\"ID\":\"b\"},{\"ID\":\"c\"}]},\"ups\":{\"data\":[{\"ID\":\"a\"}]}", "3"),
+            // DELETE/PROCEDURE 만
+            rcCase("DELETE 2 → PROCEDURE 1 (첫 번째)", "\"del\":{\"data\":[{\"ID\":\"a\"},{\"ID\":\"b\"}]},\"proc\":{\"data\":[{\"MSG\":\"x\"}]}", "2"),
+            rcCase("DELETE 스킵, PROCEDURE 1",    "\"proc\":{\"data\":[{\"MSG\":\"x\"}]},\"del0\":{\"data\":[]}", "1"),
+            // 대표 없음
+            rcCase("요청 노드 없음 (전부 스킵)",   "", "0"));
+    }
+
+    private static org.junit.jupiter.params.provider.Arguments rcCase(String name, String nodes, String expected) {
+        return org.junit.jupiter.params.provider.Arguments.of(name, "{\"operations\":{" + nodes + "}}", expected);
+    }
+
+    private ApiResponse callRecordCountApi(String api, String body) {
+        TestConfig.setEndpoint(api + "/dbconnector");
+        endpoint = TestConfig.getEndpoint(endpoint);
+        return apiClient.callApi(endpoint, null, body);
+    }
+
+    @ParameterizedTest(name = "TC108 [{index}] {0} → {2}")
+    @Order(108)
+    @org.junit.jupiter.params.provider.MethodSource("recordCountSuccessCombos")
+    @DisplayName("TC108 - CUSTOM-LOG-recordcount 헤더 : 성공 조합별 대표 오퍼레이션/건수")
+    void testRecordCountHeader_successCombinations(String name, String body, String expected) {
+        ApiResponse response = callRecordCountApi("apitest_rc_combo", body);
+        assertThat(response.isSuccess()).as("%s 호출 성공 (body=%s)", name, body).isTrue();
+        String header = response.getHeader(RECORD_COUNT_HEADER);
+        assertThat(header).as("%s : 헤더 값", name).isEqualTo(expected);
+        if (response.getJsonResponse().path("operations").fields().hasNext()) {
+            assertThat(header).as("%s : 응답 operations 기반 계산과 일치", name)
+                    .isEqualTo(computeExpectedRecordCountHeader(response));
+        }
+        log.info("TC108 {} - PASSED (header={})", name, header);
+    }
+
+    @Test
+    @Order(109)
+    @DisplayName("TC109 - CUSTOM-LOG-recordcount 헤더 : UPDATE 성공 후 같은 트랜잭션 SELECT 실패 → 롤백이므로 0")
+    void testRecordCountHeader_rolledBackIsZero() {
+        ApiResponse response = callRecordCountApi("apitest_rc_combo",
+                "{\"operations\":{\"upd\":{\"data\":[{\"ID\":\"a\"},{\"ID\":\"b\"}]},\"failsel\":{\"data\":[{\"Z\":0}]}}}");
+        assertThat(response.isSuccess()).as("failsel(1/0) 로 요청 실패").isFalse();
+        assertThat(response.isOperationSuccess("upd")).as("upd 자체는 성공").isTrue();
+        assertThat(response.getOperation("upd").path("committed").asBoolean()).as("upd 는 롤백됨").isFalse();
+        assertThat(response.getHeader(RECORD_COUNT_HEADER)).isEqualTo("0");
+        assertThat(response.getHeader(RECORD_COUNT_HEADER)).isEqualTo(computeExpectedRecordCountHeader(response));
+        log.info("TC109 - PASSED");
+    }
+
+    @Test
+    @Order(110)
+    @DisplayName("TC110 - CUSTOM-LOG-recordcount 헤더 : ROW 커밋 부분 성공 → 성공 건수, 전부 실패 → 0")
+    void testRecordCountHeader_rowCommitPartialSuccess() {
+        ApiResponse partial = callRecordCountApi("apitest_rc_rowcommit",
+                "{\"operations\":{\"upd_row\":{\"data\":[{\"Z\":1},{\"Z\":0},{\"Z\":1},{\"Z\":1},{\"Z\":0}]}}}");
+        assertThat(partial.isSuccess()).as("2건 실패 → 부분 실패 응답").isFalse();
+        assertThat(partial.getOperation("upd_row").path("successCount").asInt()).isEqualTo(3);
+        assertThat(partial.getHeader(RECORD_COUNT_HEADER)).as("5건 중 3건 커밋").isEqualTo("3");
+        assertThat(partial.getHeader(RECORD_COUNT_HEADER)).isEqualTo(computeExpectedRecordCountHeader(partial));
+
+        ApiResponse allFail = callRecordCountApi("apitest_rc_rowcommit",
+                "{\"operations\":{\"upd_row\":{\"data\":[{\"Z\":0},{\"Z\":0}]}}}");
+        assertThat(allFail.isSuccess()).isFalse();
+        assertThat(allFail.getHeader(RECORD_COUNT_HEADER)).as("전부 실패").isEqualTo("0");
+        log.info("TC110 - PASSED");
     }
 }

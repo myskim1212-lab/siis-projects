@@ -1,0 +1,19 @@
+# SQL 바인딩: IN (:VALS) 컬렉션 확장 (다건/단건/빈 목록→NULL/스칼라)
+api_name: apitest_sql_in
+
+target_system_key: SST0001_ORACLE
+target_system_name: SST0001_ORACLE
+target_jndi_name: jdbc/SST0001
+
+data_record_path: /operations
+operations:
+  - operation_name: sel
+    action_type: SELECT
+    data_record: data
+    sql: |
+      SELECT COUNT(*) AS CNT FROM (
+        SELECT 'a' AS V FROM DUAL UNION ALL SELECT 'b' FROM DUAL UNION ALL SELECT 'c' FROM DUAL
+      ) WHERE V IN (:VALS)
+    fields:
+      - { data_field: vals, param: VALS, type: STRING, direction: IN }
+      - { data_field: CNT,  param: CNT,  type: INT }

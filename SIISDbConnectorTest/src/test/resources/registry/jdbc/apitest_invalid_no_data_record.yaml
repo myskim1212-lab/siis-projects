@@ -1,0 +1,15 @@
+# 설정 검증: data_record 누락
+api_name: apitest_invalid_no_data_record
+
+target_system_key: SST0001_ORACLE
+target_system_name: SST0001_ORACLE
+target_jndi_name: jdbc/SST0001
+
+data_record_path: /operations
+operations:
+  - operation_name: sel
+    action_type: SELECT
+    sql: |
+      SELECT 1 AS ONE FROM DUAL
+    fields:
+      - { data_field: ONE, param: ONE, type: INT }
